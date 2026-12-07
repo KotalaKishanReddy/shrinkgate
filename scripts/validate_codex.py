@@ -123,4 +123,7 @@ def main():
         args.output.write_text(text)
     print(text)
 if __name__ == '__main__':
-    main()
+    raise SystemExit(
+        "Codex validation is suspended for the Linux preview: the legacy fixture "
+        "uses managed connect and an HTTP upstream."
+    )

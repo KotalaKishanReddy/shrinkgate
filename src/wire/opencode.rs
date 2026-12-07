@@ -163,41 +163,87 @@ pub fn status() -> String {
     };
     match std::fs::read_to_string(config_path()) {
         Ok(cur) if cur == state.get("written").and_then(|v| v.as_str()).unwrap_or("") => {
-            let base = state.get("engine_url").and_then(|v| v.as_str()).unwrap_or("?");
-            format!("opencode: connected through the ShrinkGate engine at {base}")
+            "opencode: connected through the recorded ShrinkGate route".into()
         }
         Ok(_) => "opencode: opencode.json changed since connect; run `shrinkgate uninstall opencode` to restore".into(),
         Err(_) => "opencode: opencode.json missing".into(),
     }
 }
 
-pub fn uninstall() -> anyhow::Result<bool> {
-    let state_file = wire_state_file("opencode");
-    let Some(state) = crate::wire::read_state("opencode")? else {
-        println!("Not connected by ShrinkGate. Nothing to restore for OpenCode.");
-        return Ok(crate::wire::no_other_wires(None));
+fn is_local_base_url(url: &str) -> bool {
+    url.strip_prefix("http://127.0.0.1:")
+        .and_then(|rest| rest.strip_suffix("/v1"))
+        .and_then(|port| port.parse::<u16>().ok())
+        .is_some_and(|port| port != 0)
+}
+
+fn is_valid_written(text: &str) -> bool {
+    let Ok(doc) = crate::wire::parse_json_no_duplicates(text) else {
+        return false;
     };
-    let path = config_path();
-    let written = state.get("written").and_then(|v| v.as_str()).unwrap_or("");
-    let original = state
-        .get("original")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let cur = std::fs::read_to_string(&path).unwrap_or_default();
-    if cur != written {
-        println!("OpenCode config changed since connect. Files kept; retry after resolving.");
-        return Ok(false);
-    }
-    match original {
-        Some(text) => crate::wire::atomic_write(&path, text.as_bytes())?,
-        None => {
-            let _ = std::fs::remove_file(&path);
+    let Some(obj) = doc.as_object() else {
+        return false;
+    };
+    let providers = obj
+        .get("provider")
+        .or_else(|| obj.get("providers"))
+        .and_then(Value::as_object);
+    let Some(providers) = providers else {
+        return false;
+    };
+    let required = [
+        ("shrinkgate", "@ai-sdk/anthropic", "ShrinkGate (Anthropic)"),
+        (
+            "shrinkgate-openai",
+            "@ai-sdk/openai",
+            "ShrinkGate (OpenAI Responses)",
+        ),
+        (
+            "shrinkgate-meta",
+            "@ai-sdk/openai",
+            "ShrinkGate (Meta Muse)",
+        ),
+        (
+            "shrinkgate-opencode",
+            "@ai-sdk/openai",
+            "ShrinkGate (OpenCode Zen)",
+        ),
+    ];
+    let mut base_url: Option<&str> = None;
+    for (id, npm, name) in required {
+        let Some(entry) = providers.get(id).and_then(Value::as_object) else {
+            return false;
+        };
+        if entry.get("npm").and_then(Value::as_str) != Some(npm)
+            || entry.get("name").and_then(Value::as_str) != Some(name)
+            || !entry.get("models").is_some_and(Value::is_object)
+        {
+            return false;
+        }
+        let Some(url) = entry
+            .get("options")
+            .and_then(Value::as_object)
+            .and_then(|opts| opts.get("baseURL"))
+            .and_then(Value::as_str)
+        else {
+            return false;
+        };
+        if !is_local_base_url(url) {
+            return false;
+        }
+        if let Some(prev) = base_url {
+            if prev != url {
+                return false;
+            }
+        } else {
+            base_url = Some(url);
         }
     }
-    let _ = std::fs::remove_file(&state_file);
-    if crate::wire::no_other_wires(Some("opencode")) {
-        crate::wire::systemd::remove();
-    }
-    println!("Restored OpenCode config. Restart OpenCode.");
-    Ok(true)
+    true
+}
+
+pub fn uninstall() -> anyhow::Result<()> {
+    crate::wire::recover_whole_file("opencode", &config_path(), is_valid_written, |text| {
+        crate::wire::parse_json_no_duplicates(text).is_ok_and(|doc| doc.is_object())
+    })
 }

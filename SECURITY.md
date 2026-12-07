@@ -10,7 +10,7 @@ Browser Origin requests and Host headers other than the configured loopback addr
 
 ## Traffic and credentials
 
-Requests leave your machine for the configured model provider. There is no telemetry, analytics, license service, or extra forwarding destination. Configured upstreams require HTTPS with Rustls/webpki roots, except loopback HTTP for local providers/testing. Custom upstreams receive your agent's forwarded auth headers: configure only trusted endpoints. Enterprise private CAs and HTTP proxies are not automatically configured.
+Requests leave your machine for the bound model provider. There is no telemetry, analytics, license service, or extra forwarding destination. The Linux preview requires HTTPS with Rustls/WebPKI roots; the loopback HTTP exception applies to older releases. The bound upstream receives the applicable API-key headers, so configure only trusted endpoints. Enterprise private CAs and HTTP proxies are not automatically configured.
 
 Hop-by-hop headers, Connection-nominated headers and internal routing headers are removed before forwarding. Compressed incoming bodies are rejected. Resource limits/timeouts are documented in the README; SSE streams have no fixed duration, and shutdown drains for 10 seconds. These controls do not make an exposed gateway appropriate for hostile traffic.
 

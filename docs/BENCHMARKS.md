@@ -5,7 +5,7 @@
 ```sh
 cargo build --release --locked
 ./target/release/shrinkgate benchmark --iterations 500 > benchmark.json
-./target/release/shrinkgate benchmark --input private-request.json --iterations 100
+./target/release/shrinkgate benchmark --input private-request.json --api responses --iterations 100
 ```
 
 The 12 built-in fixtures cover Messages, Chat Completions and Responses with repeated outputs, unique outputs, a changed final output, and short outputs. Tool-call/result IDs are paired. Each iteration starts with the original request and measures transformation plus JSON serialization; cloning, disk reads and network calls are excluded. Percentages use the entire compact JSON request, including schemas/metadata. Custom fixtures are never uploaded and output contains aggregate measurements only; the benchmark uses compiled default configuration.

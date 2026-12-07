@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Linux x86-64 foreground preview**: Enforce explicit `[profiles.<name>]` provider bindings (`/p/<binding_id>/...`), bypass-only forwarding (`shrink = false`), and credential-free `doctor` / `/healthz` v3 build+binding preflight.
+- **Settings-only legacy recovery**: `uninstall` and `lean off` validate legacy `v1` snapshots (including writer-specific `written` shapes, duplicate-key rejection, and pinned no-follow parent directories on Linux) while refusing `connect`, `lean on`, `uninstall --purge`, and `serve --ensure` before any mutation.
+- **Operational accounting & exact-byte promotion**: Track `connections_rejected`, `journal_write_failures`, `non_inference_requests`, and `requests_without_usage`; split GitHub Actions into non-publishing `stage.yml` and environment-gated `promote.yml` for the Linux x86-64 archive.
+
 - Fix all seven reproduced follow-up audit defects: provider selection, lean-cycle backups, hook/service ownership, streaming error/completion accounting, cancelled-request usage and diagnostic exit status.
 - Give explicit provider/default routing precedence; stop guessing a provider from JWT-shaped tokens alone.
 - Add health protocol v2 with an effective-configuration fingerprint; preserve unmanaged services and uncertain legacy hook ownership.

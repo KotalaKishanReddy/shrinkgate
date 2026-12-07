@@ -23,20 +23,14 @@ Read a file twice. Re-run the same compiler command. When identical output appea
 ## Get started
 
 > [!IMPORTANT]
-> The hardening and new commands on `main` are **unreleased**. Build from source to use the workflow below (requires **Rust 1.85+**). Published crates, binaries and containers still track their release tags.
+> This source tree implements the unreleased, bypass-only Linux provider-binding preview. Published binaries still track their release tags.
 
 ```sh
-git clone https://github.com/KotalaKishanReddy/shrinkgate.git
-cd shrinkgate
-cargo install --path . --locked
-
-shrinkgate demo                     # Local fixture; no API keys
-shrinkgate connect claude --dry-run  # Inspect the proposed settings
-shrinkgate connect claude            # Or: codex / opencode
-shrinkgate doctor
+cargo build --locked
+./target/debug/shrinkgate demo     # Offline transform fixture
 ```
 
-Start a new agent session after connecting. Keep using your agent's own authentication. To undo the change: `shrinkgate uninstall claude`.
+For a foreground trial, follow [the isolated preview setup](docs/OPERATIONS.md). Run `env --profile <name>` to get the two base-URL forms and `doctor --profile <name>` to verify the running executable and binding. Use a disposable client session that preserves `/p/<binding-id>`. Keep your normal client profile direct.
 
 <details>
 <summary><strong>Install a published release instead</strong> — Cargo, verified binaries, Windows</summary>
@@ -75,9 +69,8 @@ Installers verify the matching archive's SHA-256 checksum **before extraction**.
 [Replay the recording](docs/demo.cast) with `asciinema play docs/demo.cast`. Playback is paced for readability; the fixture runs locally without provider credentials.
 
 ```text
-Coding agent ──► ShrinkGate · 127.0.0.1:18793 ──► Your model provider
-                       earlier duplicates → hash stubs
-                       latest identical copy → unchanged
+Disposable client ──► ShrinkGate · /p/<binding-id> ──► Bound provider
+                                   preview preserves request bytes
 ```
 
 **History replay alone creates no savings.** If a payload appears only once in the current request, it stays intact. The shrink pass does not remove a sole copy because it was sent on a previous turn.
@@ -86,7 +79,7 @@ Coding agent ──► ShrinkGate · 127.0.0.1:18793 ──► Your model provid
 
 ```sh
 shrinkgate benchmark --iterations 500
-shrinkgate benchmark --input private-request.json
+shrinkgate benchmark --input private-request.json --api responses
 shrinkgate stats --json
 ```
 
@@ -112,14 +105,7 @@ A client passing a local fixture does not certify its live provider or every age
 
 ## Bring your agent
 
-| Agent | Connect | Notes |
-| :--- | :--- | :--- |
-| **Claude Code** | `shrinkgate connect claude` | Messages API; optional `--lean` and `--statusline`; live authentication unverified |
-| **Codex** | `shrinkgate connect codex` | Responses API; `--env-key OPENAI_API_KEY` for API-key mode; live sign-in currently blocked |
-| **OpenCode** | `shrinkgate connect opencode` | Adds providers; select a `shrinkgate/` model; explicit Meta/Zen routing |
-| **Other HTTP clients** | `shrinkgate env` | Messages, Chat Completions and Responses; HTTP/SSE, no WebSockets |
-
-Muse is an experimental helper, not a verified integration. It requires `default_upstream = "meta"`. See [compatibility notes](docs/COMPATIBILITY.md).
+The foreground preview accepts manual API-key clients for Messages, Chat Completions, and Responses over HTTP/SSE. Managed connects for Claude, Codex, OpenCode and Muse refuse before changing files or starting services. Clients that strip the binding path or require account sign-in should remain direct.
 
 <details>
 <summary><strong>CLI reference</strong></summary>
@@ -127,13 +113,13 @@ Muse is an experimental helper, not a verified integration. It requires `default
 | Command | Purpose |
 | :--- | :--- |
 | `serve [--port N] [--no-shrink]` | Foreground gateway; bypass mode preserves request body bytes |
-| `connect <agent> [--dry-run] [--no-service]` | Preview or connect, with a saved recovery snapshot |
-| `uninstall <agent>` | Restore managed settings while preserving external edits |
-| `doctor` | Check local identity, version, configuration and wiring |
+| `connect <agent>` | Disabled in the foreground preview |
+| `uninstall <agent>` | Restore verified legacy settings; keep snapshots, journals and engine state |
+| `doctor --profile <name>` | Verify the running executable, readiness protocol, binding and bypass mode |
 | `status [agent]` / `stats [--json]` | Wiring, estimated reductions, provider usage and failed attempts |
-| `demo` / `benchmark` | Offline proxy demo and transformation measurements |
-| `lean on\|off\|status` | Optional Claude compaction setting |
-| `env` / `config` / `statusline` | Manual routing, resolved options and terminal summary |
+| `demo` / `benchmark` | Offline transform demo and measurements |
+| `lean off\|status` | Recover or inspect the Claude compact-window setting |
+| `env --profile <name>` / `config` / `statusline` | Manual routing, resolved options and terminal summary |
 
 </details>
 

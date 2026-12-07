@@ -1,0 +1,88 @@
+name: promote
+on:
+  workflow_dispatch:
+    inputs:
+      stage_run_id:
+        description: Staging workflow run ID
+        required: true
+        type: string
+      stage_run_attempt:
+        description: Staging workflow run attempt
+        required: true
+        default: '1'
+        type: string
+      commit:
+        description: Approved 40-character commit SHA
+        required: true
+        type: string
+      version:
+        description: Approved version (without leading v)
+        required: true
+        type: string
+      sums_sha256:
+        description: Approved SHA-256 of SHA256SUMS from staging run summary
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  promote-linux-preview:
+    name: promote-github-archive
+    runs-on: ubuntu-24.04
+    environment: release
+    steps:
+      - name: Verify staging run and download exact artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          RUN_JSON=$(gh api "repos/${{ github.repository }}/actions/runs/${{ inputs.stage_run_id }}/attempts/${{ inputs.stage_run_attempt }}")
+          WORKFLOW_PATH=$(echo "$RUN_JSON" | jq -r '.path')
+          CONCLUSION=$(echo "$RUN_JSON" | jq -r '.conclusion')
+          test "$WORKFLOW_PATH" = ".github/workflows/stage.yml"
+          test "$CONCLUSION" = "success"
+          ARTIFACT="shrinkgate-stage-${{ inputs.commit }}-${{ inputs.stage_run_id }}-${{ inputs.stage_run_attempt }}"
+          mkdir -p staged
+          gh run download "${{ inputs.stage_run_id }}" --repo "${{ github.repository }}" --name "$ARTIFACT" --dir staged
+          cd staged
+          ACTUAL_SUMS=$(sha256sum SHA256SUMS | awk '{print $1}')
+          test "$ACTUAL_SUMS" = "${{ inputs.sums_sha256 }}"
+          sha256sum -c SHA256SUMS
+          test "$(jq -r '.commit' provenance.json)" = "${{ inputs.commit }}"
+          test "$(jq -r '.version' provenance.json)" = "${{ inputs.version }}"
+          test "$(jq -r '.target' provenance.json)" = "x86_64-unknown-linux-gnu"
+
+      - name: Create tag if absent and publish verified draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          TAG="v${{ inputs.version }}"
+          COMMIT="${{ inputs.commit }}"
+          ARCHIVE="shrinkgate-${TAG}-x86_64-linux.tar.gz"
+          EXISTING_TAG=$(gh api "repos/${{ github.repository }}/git/ref/tags/${TAG}" --jq '.object.sha' 2>/dev/null || true)
+          if [ -n "$EXISTING_TAG" ]; then
+            test "$EXISTING_TAG" = "$COMMIT"
+          else
+            gh api "repos/${{ github.repository }}/git/refs" -f "ref=refs/tags/${TAG}" -f "sha=${COMMIT}"
+          fi
+          gh release create "$TAG" \
+            --repo "${{ github.repository }}" \
+            --draft \
+            --target "$COMMIT" \
+            --verify-tag \
+            --title "ShrinkGate ${TAG} (Linux x86-64 preview)" \
+            --notes-file staged/qualification-report.md \
+            "staged/${ARCHIVE}" \
+            staged/SHA256SUMS \
+            staged/provenance.json \
+            staged/qualification-report.md \
+            staged/demo.log \
+            staged/soak.json
+          mkdir -p reverify
+          gh release download "$TAG" --repo "${{ github.repository }}" --dir reverify
+          (cd reverify && sha256sum -c SHA256SUMS)
+          gh release edit "$TAG" --repo "${{ github.repository }}" --draft=false

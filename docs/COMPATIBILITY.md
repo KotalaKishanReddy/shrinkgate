@@ -1,5 +1,7 @@
 # Compatibility and release gates
 
+**Linux preview scope:** The initial preview target is the Linux `x86_64-unknown-linux-gnu` foreground archive only (`shrink = false` bypass mode, manual checksum verification and extraction into a fresh directory; no upgrade installer is shipped or advertised). macOS and Windows targets, container images, crates.io, managed setup, and opt-in shrinking remain deferred until their respective qualification gates pass.
+
 | Surface | Automated coverage | Still requires live validation |
 | --- | --- | --- |
 | Anthropic Messages | Tool-result dedup, protected blocks, mock SSE proxy | Current Claude Code versions; API-key and subscription auth |

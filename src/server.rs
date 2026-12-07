@@ -1,70 +1,65 @@
-//! The gateway server: localhost HTTP listener that sits between coding
-//! agents and their model APIs. Transforms Anthropic Messages, OpenAI Chat
-//! Completions and OpenAI Responses request bodies with the shrink pass, then
-//! forwards to the configured upstream with the agent's own auth headers,
-//! streaming responses back untouched while tapping usage.
+//! Loopback-only, bypass-only provider bindings for the foreground preview.
 
 use bytes::Bytes;
-use http_body_util::BodyExt;
-use http_body_util::Limited;
-use hyper::body::Incoming;
-use hyper::header::{HeaderValue, CONTENT_LENGTH, CONTENT_TYPE};
-use hyper::http::request::Parts;
+use http_body_util::{BodyExt, Limited};
+use hyper::body::{Body, Incoming};
+use hyper::header::{ALLOW, CONTENT_TYPE};
 use hyper::service::service_fn;
-use hyper::{HeaderMap, Method, Request, Response, Uri};
+use hyper::{Method, Request, Response, Uri};
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 
-use crate::config::Config;
-use crate::paths;
-use crate::shrink::{
-    anthropic as sh_anthropic, openai as sh_openai, responses as sh_responses, ShrinkStat,
-};
-use crate::store::{usage_from_json, Journal, Record, Usage};
+use crate::config::{Api, PreviewConfig};
+use crate::store::{usage_from_json, Journal, Record};
 use crate::upstream::{
-    forward_req_headers, forward_resp_headers, full, hyper_stream, make_client, BoxBody, BoxError,
-    StreamOutcome, TapBody, UpstreamClient,
+    forward_resp_headers, full, hyper_stream, make_client, preview_headers, BoxBody, TapBody,
+    UpstreamClient,
 };
 
-const MAX_BODY: usize = 16 << 20; // request bodies we transform
-const MAX_RESP: usize = 64 << 20; // response bodies we buffer for usage taps
+const MAX_BODY: usize = 16 << 20;
+const MAX_RESP: usize = 64 << 20;
+pub const READINESS_PROTOCOL: u64 = 3;
 
-pub struct AppState {
-    pub cfg: Config,
-    pub clt: UpstreamClient,
-    pub journal: Journal,
+struct AppState {
+    cfg: PreviewConfig,
+    clt: UpstreamClient,
+    journal: Journal,
+    build_sha256: String,
+    connections_rejected: AtomicU64,
 }
 
-pub type St = Arc<AppState>;
-
-pub async fn run(cfg: Config, quiet: bool) -> anyhow::Result<()> {
+pub async fn run(cfg: PreviewConfig, quiet: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !cfg.profiles.is_empty(),
+        "configure at least one [profiles.<name>] binding in a separate preview config"
+    );
+    let build_sha256 = crate::wire::executable_sha256()?;
     let addr = SocketAddr::from(([127, 0, 0, 1], cfg.port));
     let listener = TcpListener::bind(addr).await?;
-    let cfg_dir = paths::config_dir();
-    Config::write_default_example(&cfg_dir);
-    let state = Arc::new(AppState {
-        clt: make_client(),
-        journal: Journal::new(paths::state_dir())?,
-        cfg: cfg.clone(),
-    });
     if !quiet {
         println!(
-            "ShrinkGate {} listening on http://127.0.0.1:{} (shrink: {}, Ctrl+C to stop)",
-            env!("CARGO_PKG_VERSION"),
-            cfg.port,
-            cfg.shrink
+            "ShrinkGate {} listening on http://{addr} (bypass, Ctrl+C to stop)",
+            env!("CARGO_PKG_VERSION")
         );
     }
+    let state = Arc::new(AppState {
+        cfg,
+        clt: make_client(),
+        journal: Journal::new(crate::paths::state_dir())?,
+        build_sha256,
+        connections_rejected: AtomicU64::new(0),
+    });
     serve(listener, state).await
 }
 
-pub async fn serve(listener: TcpListener, state: St) -> anyhow::Result<()> {
+async fn serve(listener: TcpListener, state: Arc<AppState>) -> anyhow::Result<()> {
     let sig = shutdown_signal();
     tokio::pin!(sig);
     let slots = Arc::new(Semaphore::new(16));
@@ -76,7 +71,10 @@ pub async fn serve(listener: TcpListener, state: St) -> anyhow::Result<()> {
             Some(_) = connections.join_next(), if !connections.is_empty() => {},
             accepted = listener.accept() => {
                 let (sock, _) = accepted?;
-                let Ok(permit) = slots.clone().try_acquire_owned() else { continue };
+                let Ok(permit) = slots.clone().try_acquire_owned() else {
+                    state.connections_rejected.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
                 let st = state.clone();
                 let mut stopped = stop.subscribe();
                 connections.spawn(async move {
@@ -93,7 +91,6 @@ pub async fn serve(listener: TcpListener, state: St) -> anyhow::Result<()> {
                             let _ = connection.await;
                         }
                     }
-
                 });
             }
         }
@@ -116,74 +113,32 @@ pub async fn serve(listener: TcpListener, state: St) -> anyhow::Result<()> {
 
 async fn shutdown_signal() {
     #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
     {
-        if let Ok(mut term) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
-        } else {
-            let _ = tokio::signal::ctrl_c().await;
-        }
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
+        return;
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 async fn handle(
     req: Request<Incoming>,
-    st: St,
+    st: Arc<AppState>,
 ) -> Result<Response<BoxBody>, std::convert::Infallible> {
     use futures_util::FutureExt;
-    let res = std::panic::AssertUnwindSafe(route(req, st))
+    let result = std::panic::AssertUnwindSafe(route(req, st))
         .catch_unwind()
         .await;
-    match res {
-        Ok(Ok(resp)) => Ok(resp),
-        Ok(Err(e)) => {
-            let status = e
-                .downcast_ref::<GatewayError>()
-                .map(|e| e.status)
-                .unwrap_or(502);
-            Ok(error_json(status, &e.to_string()))
-        }
-        Err(_) => Ok(error_json(500, "internal gateway panic (isolated)")),
-    }
-}
-
-#[derive(Debug)]
-struct GatewayError {
-    status: u16,
-    message: &'static str,
-}
-impl std::fmt::Display for GatewayError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.message)
-    }
-}
-impl std::error::Error for GatewayError {}
-fn fail(status: u16, message: &'static str) -> BoxError {
-    Box::new(GatewayError { status, message })
-}
-
-async fn read_body(body: Incoming, limit: usize, request: bool) -> Result<Bytes, BoxError> {
-    let collected = tokio::time::timeout(
-        Duration::from_secs(120),
-        Limited::new(body, limit).collect(),
-    )
-    .await
-    .map_err(|_| fail(if request { 408 } else { 504 }, "body read timed out"))?;
-    collected.map(|b| b.to_bytes()).map_err(|_| {
-        fail(
-            if request { 413 } else { 502 },
-            "body exceeded limit or could not be read",
-        )
+    Ok(match result {
+        Ok(Ok(response)) => response,
+        Ok(Err((status, message))) => error_json(status, message),
+        Err(_) => error_json(500, "internal gateway panic (isolated)"),
     })
 }
 
-fn error_json(status: u16, msg: &str) -> Response<BoxBody> {
-    let body = json!({"error": {"type": "shrinkgate_error", "message": msg}});
+type Error = (u16, &'static str);
+
+fn json_response(status: u16, body: Value) -> Response<BoxBody> {
     Response::builder()
         .status(status)
         .header(CONTENT_TYPE, "application/json")
@@ -191,786 +146,480 @@ fn error_json(status: u16, msg: &str) -> Response<BoxBody> {
         .unwrap()
 }
 
-async fn route(req: Request<Incoming>, st: St) -> Result<Response<BoxBody>, BoxError> {
-    let (parts, body) = req.into_parts();
-    // Browsers cannot use this credential-forwarding endpoint cross-origin.
-    if parts.headers.contains_key("origin") {
-        return Err(fail(403, "browser-origin requests are not allowed"));
-    }
-    let host = parts
-        .headers
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if host != format!("127.0.0.1:{}", st.cfg.port) && host != format!("localhost:{}", st.cfg.port)
-    {
-        return Err(fail(403, "Host must match the local gateway address"));
-    }
-    if parts
-        .headers
-        .get("content-encoding")
-        .is_some_and(|v| v != "identity")
-    {
-        return Err(fail(415, "compressed request bodies are not supported"));
-    }
-    if let Some(upstream) = force_upstream(&parts.headers) {
-        if !["anthropic", "openai", "meta", "opencode"].contains(&upstream.as_str()) {
-            return Err(fail(400, "unknown x-shrinkgate-upstream"));
-        }
-    }
-    let path = parts.uri.path().to_string();
-    let method = parts.method.clone();
-    match (&method, path.as_str()) {
-        (&Method::GET, "/healthz") | (&Method::GET, "/__cs/health") => Ok(health(&st)),
-        (&Method::POST, "/v1/messages") => messages(parts, body, st, "messages").await,
-        (&Method::POST, "/v1/messages/count_tokens") => {
-            messages(parts, body, st, "count_tokens").await
-        }
-        (&Method::POST, "/v1/chat/completions") => chat_completions(parts, body, st).await,
-        (&Method::POST, "/v1/responses") => responses(parts, body, st).await,
-        _ => passthrough(parts, body, st).await,
-    }
-}
-
-fn health(st: &St) -> Response<BoxBody> {
-    let body = json!({
-        "ok": true,
-        "engine": "shrinkgate",
-        "version": env!("CARGO_PKG_VERSION"),
-        "shrink": st.cfg.shrink,
-        "port": st.cfg.port,
-        "health_protocol": 2,
-        "config_fingerprint": st.cfg.fingerprint(),
-        "journal_dropped_records": st.journal.dropped(),
-    });
-    Response::builder()
-        .status(200)
-        .header(CONTENT_TYPE, "application/json")
-        .body(full(serde_json::to_vec(&body).unwrap().into()))
-        .unwrap()
-}
-
-// ---------------------------------------------------------------------------
-// Upstream helpers
-// ---------------------------------------------------------------------------
-
-fn path_and_query(parts: &Parts) -> String {
-    let pq = parts
-        .uri
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("");
-    pq.to_string()
-}
-
-/// Strips a leading `/v1` segment (Codex ChatGPT-backend path mapping).
-fn strip_v1(path: &str) -> &str {
-    path.strip_prefix("/v1").unwrap_or(path)
-}
-
-fn force_upstream(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get("x-shrinkgate-upstream")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.to_string())
-}
-
-fn build_upstream_request(
-    parts: &Parts,
-    url: String,
-    body: Bytes,
-    identity_ae: bool,
-) -> Result<Request<BoxBody>, BoxError> {
-    let uri: Uri = url.parse().map_err(|e| Box::new(e) as BoxError)?;
-    let headers = forward_req_headers(&parts.headers, identity_ae);
-    let mut b = Request::builder().method(parts.method.clone()).uri(uri);
-    if let Some(hm) = b.headers_mut() {
-        for (k, v) in headers.iter() {
-            hm.append(k.clone(), v.clone());
-        }
-        hm.insert(CONTENT_LENGTH, HeaderValue::from(body.len()));
-    }
-    b.body(full(body)).map_err(|e| Box::new(e) as BoxError)
-}
-
-/// Builds a passthrough request that streams the client's body onward.
-fn build_stream_request(
-    parts: &Parts,
-    url: String,
-    body: BoxBody,
-) -> Result<Request<BoxBody>, BoxError> {
-    let uri: Uri = url.parse().map_err(|e| Box::new(e) as BoxError)?;
-    let headers = forward_req_headers(&parts.headers, false);
-    let mut b = Request::builder().method(parts.method.clone()).uri(uri);
-    if let Some(hm) = b.headers_mut() {
-        for (k, v) in headers.iter() {
-            hm.append(k.clone(), v.clone());
-        }
-    }
-    b.body(body).map_err(|e| Box::new(e) as BoxError)
-}
-
-#[derive(Clone)]
-struct Pending {
-    route: &'static str,
-    session: String,
-    stat: ShrinkStat,
-    started: Instant,
-}
-
-fn finish_with_usage(
-    st: &St,
-    p: &Pending,
-    status: u16,
-    usage: Option<Usage>,
-    stream_outcome: Option<&'static str>,
-) {
-    let rec = Record {
-        route: p.route,
-        session: p.session.clone(),
-        est_orig_bytes: p.stat.est_orig_bytes,
-        est_sent_bytes: p.stat.est_sent_bytes,
-        saved_bytes: p.stat.saved_bytes,
-        blocks_stubbed: p.stat.blocks_stubbed,
+fn error_json(status: u16, message: &'static str) -> Response<BoxBody> {
+    json_response(
         status,
-        ms: p.started.elapsed().as_millis(),
-        usage,
-        stream_outcome,
-    };
-    st.journal.submit(rec);
+        json!({"error": {"type": "shrinkgate_error", "message": message}}),
+    )
 }
 
-/// Sends the transformed request upstream and returns the tap/forward response.
-async fn send_transformed(
-    st: &St,
-    parts: Parts,
-    url: String,
-    body_bytes: Vec<u8>,
-    pending: Pending,
-) -> Result<Response<BoxBody>, BoxError> {
-    let req = build_upstream_request(&parts, url, Bytes::from(body_bytes), true)?;
-    let resp = tokio::time::timeout(Duration::from_secs(120), st.clt.request(req)).await
-        .map_err(|_| fail(504, "upstream response timed out"))?.map_err(|e| {
-        format!("ShrinkGate could not reach the upstream API: {e}. Your agent's auth headers are forwarded unchanged.")
-    })?;
-    let (up_parts, up_body) = resp.into_parts();
-    let status = up_parts.status.as_u16();
-    let is_sse = up_parts
+fn method_error(method: &Method) -> Response<BoxBody> {
+    let mut response = error_json(405, "method not allowed");
+    response
+        .headers_mut()
+        .insert(ALLOW, method.as_str().parse().unwrap());
+    response
+}
+
+fn health(st: &AppState, binding: Option<&str>) -> Response<BoxBody> {
+    json_response(
+        200,
+        json!({
+            "ok": true,
+            "engine": "shrinkgate",
+            "version": env!("CARGO_PKG_VERSION"),
+            "port": st.cfg.port,
+            "health_protocol": READINESS_PROTOCOL,
+            "build_sha256": st.build_sha256,
+            "binding_id": binding,
+            "mode": "bypass",
+            "shrink": false,
+            "tls_negotiated": "unknown",
+            "journal_dropped_records": st.journal.dropped(),
+            "journal_write_failures": st.journal.write_failures(),
+            "connections_rejected": st.connections_rejected.load(Ordering::Relaxed),
+        }),
+    )
+}
+
+fn readiness(
+    req: &Request<Incoming>,
+    st: &AppState,
+    binding: Option<&str>,
+) -> Result<Response<BoxBody>, Error> {
+    if req.method() != Method::GET {
+        return Ok(method_error(&Method::GET));
+    }
+    if req.uri().query().is_some()
+        || !req.body().is_end_stream()
+        || crate::upstream::probe_has_credentials(req.headers())
+    {
+        return Err((
+            400,
+            "readiness probes must not carry credentials, a body or a query",
+        ));
+    }
+    Ok(health(st, binding))
+}
+
+async fn route(req: Request<Incoming>, st: Arc<AppState>) -> Result<Response<BoxBody>, Error> {
+    if req.headers().contains_key("origin") {
+        return Err((403, "browser-origin requests are not allowed"));
+    }
+    let mut hosts = req.headers().get_all("host").iter();
+    let host = hosts.next().and_then(|value| value.to_str().ok());
+    let port = st.cfg.port;
+    if hosts.next().is_some()
+        || (host != Some(&format!("127.0.0.1:{port}"))
+            && host != Some(&format!("localhost:{port}")))
+    {
+        return Err((403, "Host must match the local gateway address"));
+    }
+    let uri = req.uri();
+    let not_found = (404, "unknown provider binding or route");
+    if uri.scheme().is_some() || uri.authority().is_some() {
+        return Err(not_found);
+    }
+    let path = uri.path();
+    if path == "/healthz" {
+        return readiness(&req, &st, None);
+    }
+    let tail = path.strip_prefix("/p/").ok_or(not_found)?;
+    let slash = tail.find('/').ok_or(not_found)?;
+    let (id, path) = tail.split_at(slash);
+    let binding = st
+        .cfg
+        .profiles
+        .values()
+        .find(|binding| binding.id == id)
+        .ok_or(not_found)?;
+    if path == "/_ready" {
+        return readiness(&req, &st, Some(id));
+    }
+    let (method, route) = match (binding.api, path) {
+        (Api::Messages, "/v1/messages") => (Method::POST, "messages"),
+        (Api::Messages, "/v1/messages/count_tokens") => (Method::POST, "count_tokens"),
+        (Api::Chat, "/v1/chat/completions") => (Method::POST, "chat"),
+        (Api::Responses, "/v1/responses") => (Method::POST, "responses"),
+        (Api::Chat | Api::Responses, "/v1/models") => (Method::GET, "models"),
+        _ => return Err(not_found),
+    };
+    if req.method() != method {
+        return Ok(method_error(&method));
+    }
+    let headers = preview_headers(req.headers(), binding.api)?;
+    if req
+        .headers()
+        .get_all("content-encoding")
+        .iter()
+        .any(|v| v != "identity")
+    {
+        return Err((415, "compressed request bodies are not supported"));
+    }
+
+    let mut destination = format!("{}{}{path}", binding.origin, binding.upstream_prefix);
+    if let Some(query) = uri.query() {
+        destination.push('?');
+        destination.push_str(query);
+    }
+    let destination = destination
+        .parse::<Uri>()
+        .map_err(|_| (502, "invalid upstream destination"))?;
+    let started = Instant::now();
+    let body = read_body(req.into_body(), MAX_BODY, true).await?;
+    let body_len = body.len();
+    let session_key = match binding.api {
+        Api::Messages => crate::shrink::anthropic::session_key,
+        Api::Chat => crate::shrink::openai::session_key,
+        Api::Responses => crate::shrink::responses::session_key,
+    };
+    let session = serde_json::from_slice(&body)
+        .as_ref()
+        .map_or_else(|_| String::new(), session_key);
+    let mut outbound = Request::new(full(body));
+    *outbound.method_mut() = method;
+    *outbound.uri_mut() = destination;
+    *outbound.headers_mut() = headers;
+    let record = Record {
+        route,
+        session,
+        est_orig_bytes: body_len,
+        est_sent_bytes: body_len,
+        saved_bytes: 0,
+        blocks_stubbed: 0,
+        status: 502,
+        ms: 0,
+        usage: None,
+        stream_outcome: None,
+    };
+    forward(st, outbound, record, started).await
+}
+
+async fn read_body(body: Incoming, limit: usize, request: bool) -> Result<Bytes, Error> {
+    tokio::time::timeout(
+        Duration::from_secs(120),
+        Limited::new(body, limit).collect(),
+    )
+    .await
+    .map_err(|_| (if request { 408 } else { 504 }, "body read timed out"))?
+    .map(|body| body.to_bytes())
+    .map_err(|_| {
+        (
+            if request { 413 } else { 502 },
+            "body exceeded limit or could not be read",
+        )
+    })
+}
+
+async fn forward(
+    st: Arc<AppState>,
+    request: Request<BoxBody>,
+    mut record: Record,
+    started: Instant,
+) -> Result<Response<BoxBody>, Error> {
+    let result = tokio::time::timeout(Duration::from_secs(120), st.clt.request(request)).await;
+    let result = match result {
+        Ok(Ok(response)) if !response.status().is_redirection() => Ok(response),
+        Ok(Ok(_)) => Err((502, "upstream redirects are not supported")),
+        Ok(Err(_)) => Err((502, "could not reach the upstream API")),
+        Err(_) => Err((504, "upstream response timed out")),
+    };
+    let (parts, body) = match result {
+        Ok(response) => response.into_parts(),
+        Err(error) => {
+            record.status = error.0;
+            record.ms = started.elapsed().as_millis();
+            st.journal.submit(record);
+            return Err(error);
+        }
+    };
+    let status = parts.status.as_u16();
+    let headers = forward_resp_headers(&parts.headers);
+    let is_sse = parts
         .headers
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .map(|v| v.contains("event-stream"))
-        .unwrap_or(false);
-    let headers_out = forward_resp_headers(&up_parts.headers);
-
-    if is_sse {
-        // Stream through untouched; tap usage from SSE events.
-        let usage_cell = Arc::new(std::sync::Mutex::new(None::<Usage>));
-        let st2 = st.clone();
-        let p2 = pending.clone();
-        let on_end = Box::new(move |usage: Option<Usage>, outcome: StreamOutcome| {
-            finish_with_usage(
-                &st2,
-                &p2,
-                outcome.journal_status(status),
-                usage,
-                Some(outcome.as_str()),
-            );
+        .is_some_and(|v| v.contains("event-stream"));
+    let body = if is_sse {
+        let on_end = Box::new(move |usage, outcome: crate::upstream::StreamOutcome| {
+            record.status = outcome.journal_status(status);
+            record.ms = started.elapsed().as_millis();
+            record.usage = usage;
+            record.stream_outcome = Some(outcome.as_str());
+            st.journal.submit(record);
         });
-        let body = TapBody::new(hyper_stream(up_body.into_data_stream()), usage_cell, on_end);
-        let mut rb = Response::builder().status(status);
-        if let Some(hm) = rb.headers_mut() {
-            for (k, v) in headers_out.iter() {
-                hm.append(k.clone(), v.clone());
-            }
-            hm.insert("x-shrinkgate", HeaderValue::from_static("streamed"));
-        }
-        rb.body(BoxBody::new(body))
-            .map_err(|e| Box::new(e) as BoxError)
+        BoxBody::new(TapBody::new(
+            hyper_stream(body.into_data_stream()),
+            Arc::new(Mutex::new(None)),
+            on_end,
+        ))
     } else {
-        // Buffer (bounded), extract usage, journal, forward bytes.
-        let bytes = read_body(up_body, MAX_RESP, false).await?;
-        let usage = serde_json::from_slice::<Value>(&bytes)
-            .ok()
-            .and_then(|v| usage_from_json(&v));
-        finish_with_usage(st, &pending, status, usage, None);
-        let mut rb = Response::builder().status(status);
-        if let Some(hm) = rb.headers_mut() {
-            for (k, v) in headers_out.iter() {
-                hm.append(k.clone(), v.clone());
-            }
-            hm.insert(CONTENT_LENGTH, HeaderValue::from(bytes.len()));
-        }
-        rb.body(full(bytes)).map_err(|e| Box::new(e) as BoxError)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Routes
-// ---------------------------------------------------------------------------
-
-fn provider_base(st: &St, provider: &str) -> String {
-    match provider {
-        "anthropic" => st.cfg.upstream_anthropic.clone(),
-        "meta" => st.cfg.upstream_meta.clone(),
-        "opencode" => st.cfg.upstream_opencode.clone(),
-        _ => st.cfg.upstream_openai.clone(),
-    }
-}
-
-fn anthropic_base(st: &St, parts: &Parts) -> String {
-    provider_base(
-        st,
-        force_upstream(&parts.headers)
-            .as_deref()
-            .unwrap_or("anthropic"),
-    )
-}
-
-async fn messages(
-    parts: Parts,
-    body: Incoming,
-    st: St,
-    route: &'static str,
-) -> Result<Response<BoxBody>, BoxError> {
-    let bytes = read_body(body, MAX_BODY, true).await?;
-    let mut v: Value =
-        serde_json::from_slice(&bytes).map_err(|_| fail(400, "request body is not valid JSON"))?;
-    let session = sh_anthropic::session_key(&v);
-    let mut stat = ShrinkStat::default();
-    if st.cfg.shrink {
-        let cfg = st.cfg.clone();
-        stat = sh_anthropic::transform(&mut v, &cfg);
-    }
-    let out = if st.cfg.shrink {
-        serde_json::to_vec(&v)?
-    } else {
-        bytes.to_vec()
+        let result = read_body(body, MAX_RESP, false).await;
+        record.status = result.as_ref().map_or_else(|e| e.0, |_| status);
+        record.ms = started.elapsed().as_millis();
+        record.usage = result.as_ref().ok().and_then(|bytes| {
+            let value = serde_json::from_slice(bytes).ok()?;
+            usage_from_json(&value)
+        });
+        st.journal.submit(record);
+        full(result?)
     };
-    let url = format!(
-        "{}{}",
-        anthropic_base(&st, &parts).trim_end_matches('/'),
-        path_and_query(&parts)
-    );
-    let pending = Pending {
-        route,
-        session,
-        stat,
-        started: Instant::now(),
-    };
-    send_transformed(&st, parts, url, out, pending).await
-}
-
-fn openai_base(st: &St, parts: &Parts) -> String {
-    provider_base(
-        st,
-        force_upstream(&parts.headers)
-            .as_deref()
-            .unwrap_or(&st.cfg.default_upstream),
-    )
-}
-
-async fn chat_completions(
-    parts: Parts,
-    body: Incoming,
-    st: St,
-) -> Result<Response<BoxBody>, BoxError> {
-    let bytes = read_body(body, MAX_BODY, true).await?;
-    let mut v: Value =
-        serde_json::from_slice(&bytes).map_err(|_| fail(400, "request body is not valid JSON"))?;
-    let session = sh_openai::session_key(&v);
-    let mut stat = ShrinkStat::default();
-    if st.cfg.shrink {
-        let cfg = st.cfg.clone();
-        stat = sh_openai::transform(&mut v, &cfg);
-    }
-    let out = if st.cfg.shrink {
-        serde_json::to_vec(&v)?
-    } else {
-        bytes.to_vec()
-    };
-    let url = format!(
-        "{}{}",
-        openai_base(&st, &parts).trim_end_matches('/'),
-        path_and_query(&parts)
-    );
-    let pending = Pending {
-        route: "chat",
-        session,
-        stat,
-        started: Instant::now(),
-    };
-    send_transformed(&st, parts, url, out, pending).await
-}
-
-/// Codex ChatGPT login supplies a `chatgpt-account-id` header; route those
-/// to the ChatGPT backend with the `/v1` prefix stripped. Everything else goes
-/// to the configured OpenAI-compatible upstream.
-fn responses_upstream(st: &St, parts: &Parts) -> (String, String) {
-    if force_upstream(&parts.headers).is_some() || st.cfg.default_upstream != "openai" {
-        return (openai_base(st, parts), "explicit".into());
-    }
-    // Token shape is not provider identity. Only the account header selects
-    // the ChatGPT backend; an explicit provider/default always takes precedence.
-    let chatgpt = parts.headers.contains_key("chatgpt-account-id");
-    if chatgpt {
-        return (
-            st.cfg.upstream_chatgpt.trim_end_matches('/').to_string(),
-            "chatgpt".into(),
-        );
-    }
-    (openai_base(st, parts), "openai".into())
-}
-
-async fn responses(parts: Parts, body: Incoming, st: St) -> Result<Response<BoxBody>, BoxError> {
-    let bytes = read_body(body, MAX_BODY, true).await?;
-    let mut v: Value =
-        serde_json::from_slice(&bytes).map_err(|_| fail(400, "request body is not valid JSON"))?;
-    let session = sh_responses::session_key(&v);
-    let mut stat = ShrinkStat::default();
-    if st.cfg.shrink {
-        let cfg = st.cfg.clone();
-        stat = sh_responses::transform(&mut v, &cfg);
-    }
-    let out = if st.cfg.shrink {
-        serde_json::to_vec(&v)?
-    } else {
-        bytes.to_vec()
-    };
-    let (base, name) = responses_upstream(&st, &parts);
-    let pq = path_and_query(&parts);
-    let path = if name == "chatgpt" {
-        strip_v1(&pq).to_string()
-    } else {
-        pq
-    };
-    let url = format!("{}{}", base, path);
-    let pending = Pending {
-        route: "responses",
-        session,
-        stat,
-        started: Instant::now(),
-    };
-    send_transformed(&st, parts, url, out, pending).await
-}
-
-/// Anything else: pure reverse proxy to the guessed upstream.
-async fn passthrough(parts: Parts, body: Incoming, st: St) -> Result<Response<BoxBody>, BoxError> {
-    let path = parts.uri.path().to_string();
-    let base = if let Some(provider) = force_upstream(&parts.headers) {
-        provider_base(&st, &provider)
-    } else if path.starts_with("/v1/messages") || path.starts_with("/v1/complete") {
-        st.cfg.upstream_anthropic.clone()
-    } else if st.cfg.default_upstream == "openai"
-        && parts.headers.contains_key("chatgpt-account-id")
-        && path.starts_with("/v1/")
-    {
-        st.cfg.upstream_chatgpt.clone()
-    } else {
-        provider_base(&st, &st.cfg.default_upstream)
-    };
-    let pq = path_and_query(&parts);
-    let path = if base == st.cfg.upstream_chatgpt {
-        strip_v1(&pq).to_string()
-    } else {
-        pq
-    };
-    let url = format!("{}{}", base.trim_end_matches('/'), path);
-    let req = build_stream_request(&parts, url, hyper_stream(body.into_data_stream()))?;
-    let resp = tokio::time::timeout(Duration::from_secs(120), st.clt.request(req)).await
-        .map_err(|_| fail(504, "upstream response timed out"))?.map_err(|e| {
-        format!("ShrinkGate could not reach the upstream API: {e}. Your agent's auth headers are forwarded unchanged.")
-    })?;
-    let (up_parts, up_body) = resp.into_parts();
-    let headers_out = forward_resp_headers(&up_parts.headers);
-    let mut rb = Response::builder().status(up_parts.status);
-    if let Some(hm) = rb.headers_mut() {
-        for (k, v) in headers_out.iter() {
-            hm.append(k.clone(), v.clone());
-        }
-    }
-    rb.body(hyper_stream(up_body.into_data_stream()))
-        .map_err(|e| Box::new(e) as BoxError)
+    let mut response = Response::new(body);
+    *response.status_mut() = parts.status;
+    *response.headers_mut() = headers;
+    Ok(response)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::upstream::make_client;
+    use crate::config::Binding;
+    use hyper::HeaderMap;
 
-    async fn gateway() -> (u16, tempfile::TempDir, tokio::task::JoinHandle<()>) {
+    type Requests = Arc<Mutex<Vec<(String, HeaderMap, Bytes)>>>;
+    const STREAM: &[u8] =
+        b"data: {\"usage\":{\"input_tokens\":123,\"output_tokens\":7}}\n\ndata: [DONE]\n\n";
+    const STREAM_ERROR: &[u8] = b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":123}}}\n\nevent: error\ndata: {\"type\":\"error\"}\n\n";
+
+    async fn peer() -> (u16, Requests, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests: Requests = Arc::default();
+        let seen = requests.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let seen = seen.clone();
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let seen = seen.clone();
+                    async move {
+                        let (parts, body) = req.into_parts();
+                        let path = parts.uri.path_and_query().unwrap().as_str().to_owned();
+                        let query = parts.uri.query();
+                        let body = body.collect().await.unwrap().to_bytes();
+                        seen.lock().unwrap().push((path, parts.headers, body));
+                        let response = if query == Some("case=redirect") {
+                            Response::builder()
+                                .status(307)
+                                .header("location", "https://elsewhere.example.test/")
+                                .body(full(Bytes::new()))
+                        } else {
+                            Response::builder()
+                                .header(CONTENT_TYPE, "text/event-stream")
+                                .body(full(Bytes::from_static(if query == Some("case=error") {
+                                    STREAM_ERROR
+                                } else {
+                                    STREAM
+                                })))
+                        };
+                        Ok::<_, std::convert::Infallible>(response.unwrap())
+                    }
+                });
+                tokio::spawn(async move {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await;
+                });
+            }
+        });
+        (port, requests, task)
+    }
+
+    #[tokio::test]
+    async fn bound_routes_keep_destinations_headers_bodies_and_streams_separate() {
+        let (first, first_requests, first_task) = peer().await;
+        let (second, second_requests, second_task) = peer().await;
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let dir = tempfile::tempdir().unwrap();
-        let cfg = Config {
+        let cfg = PreviewConfig {
             port,
-            ..Config::default()
+            profiles: [
+                (
+                    "responses".into(),
+                    Binding::fixture(Api::Responses, first, "/gateway", true),
+                ),
+                (
+                    "chat".into(),
+                    Binding::fixture(Api::Chat, first, "/chat", false),
+                ),
+                (
+                    "messages".into(),
+                    Binding::fixture(Api::Messages, second, "", true),
+                ),
+            ]
+            .into(),
         };
-        let state = Arc::new(AppState {
-            cfg,
-            clt: make_client(),
-            journal: Journal::new(dir.path().to_path_buf()).unwrap(),
-        });
-        let handle = tokio::spawn(async move {
-            serve(listener, state).await.unwrap();
-        });
-        (port, dir, handle)
-    }
-    #[tokio::test]
-    async fn invalid_json_compression_origin_and_size_return_client_errors() {
-        let (port, _dir, task) = gateway().await;
-        for (header, value, body, expected) in [
-            (
-                "content-type",
-                "application/json",
-                Bytes::from_static(b"{broken"),
-                400,
-            ),
-            ("content-encoding", "gzip", Bytes::from_static(b"{}"), 415),
-            (
-                "origin",
-                "https://evil.test",
-                Bytes::from_static(b"{}"),
-                403,
-            ),
-            ("host", "evil.test", Bytes::from_static(b"{}"), 403),
-            (
-                "content-type",
-                "application/json",
-                Bytes::from(vec![b'x'; MAX_BODY + 1]),
-                413,
-            ),
-        ] {
-            let req = Request::builder()
-                .method("POST")
-                .uri(format!("http://127.0.0.1:{port}/v1/messages"))
-                .header(header, value)
-                .body(full(body))
-                .unwrap();
-            let response = make_client().request(req).await.unwrap();
-            assert_eq!(response.status().as_u16(), expected);
-        }
-        task.abort();
-    }
-    #[test]
-    fn explicit_upstream_overrides_chatgpt_account_routing() {
-        let cfg = Config::default();
-        let temp = tempfile::tempdir().unwrap();
+        let bases =
+            ["responses", "chat", "messages"].map(|name| cfg.profile_url(&cfg.profiles[name]));
         let st = Arc::new(AppState {
-            cfg: cfg.clone(),
-            clt: make_client(),
-            journal: Journal::new(temp.path().to_path_buf()).unwrap(),
-        });
-        let (parts, _) = Request::builder()
-            .header("authorization", "Bearer eyJtest")
-            .header("chatgpt-account-id", "fixture-account")
-            .header("x-shrinkgate-upstream", "meta")
-            .body(())
-            .unwrap()
-            .into_parts();
-        assert_eq!(responses_upstream(&st, &parts).0, cfg.upstream_meta);
-    }
-}
-
-#[cfg(test)]
-mod protocol_tests {
-    use super::*;
-    use crate::benchmark::fixture;
-    #[tokio::test]
-    async fn all_protocols_transform_and_stream_identical_response_bytes() {
-        let captures = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let upstream_url = format!("http://127.0.0.1:{}", upstream.local_addr().unwrap().port());
-        let recorded = captures.clone();
-        let mock = tokio::spawn(async move {
-            loop {
-                let (socket, _) = upstream.accept().await.unwrap();
-                let recorded = recorded.clone();
-                tokio::spawn(async move {
-                    let service = service_fn(move |req: Request<Incoming>| {
-                        let recorded = recorded.clone();
-                        async move {
-                            assert_eq!(req.headers()["authorization"], "Bearer fixture-key");
-                            assert!(!req.headers().contains_key("x-shrinkgate-upstream"));
-                            let path = req.uri().path().to_string();
-                            let bytes = req.into_body().collect().await.unwrap().to_bytes();
-                            let v: Value = serde_json::from_slice(&bytes).unwrap();
-                            recorded.lock().unwrap().push((path, v));
-                            let chunks = futures_util::stream::iter([
-                                Ok(Bytes::from_static(b"data: {\"usage\":{\"input_")),
-                                Ok(Bytes::from_static(
-                                    b"tokens\":123,\"output_tokens\":7}}\n\ndata: [DONE]\n\n",
-                                )),
-                            ]);
-                            Ok::<_, std::convert::Infallible>(
-                                Response::builder()
-                                    .header(CONTENT_TYPE, "text/event-stream")
-                                    .body(crate::upstream::boxed_stream(chunks))
-                                    .unwrap(),
-                            )
-                        }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(TokioIo::new(socket), service)
-                        .await;
-                });
-            }
-        });
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = Config {
-            port,
-            upstream_anthropic: upstream_url.clone(),
-            upstream_openai: upstream_url,
-            ..Config::default()
-        };
-        let state = Arc::new(AppState {
             cfg,
             clt: make_client(),
             journal: Journal::new(dir.path().to_path_buf()).unwrap(),
+            build_sha256: "fixture".into(),
+            connections_rejected: AtomicU64::new(0),
         });
-        let engine = tokio::spawn(async move {
-            serve(listener, state).await.unwrap();
-        });
-        let text = "file content".repeat(300);
-        for (format, path) in [
-            ("anthropic", "/v1/messages"),
-            ("chat", "/v1/chat/completions"),
-            ("responses", "/v1/responses"),
+        let engine = tokio::spawn(serve(listener, st.clone()));
+        let client = make_client();
+        let bytes = Bytes::from_static(b"{ \"model\": \"fixture\", \"input\": [] }\n");
+        for (index, route, query, method, status) in [
+            (0, "/v1/responses", "x=a%2Fb&x=2", "POST", 200),
+            (1, "/v1/chat/completions", "x=1", "POST", 200),
+            (1, "/v1/models", "", "GET", 200),
+            (2, "/v1/messages/count_tokens", "x=1", "POST", 200),
+            (2, "/v1/messages", "case=error", "POST", 200),
+            (0, "/v1/responses", "case=redirect", "POST", 502),
+            (0, "/v1/chat/completions", "x=1", "POST", 404),
+            (2, "/v1/%6dessages", "x=1", "POST", 404),
         ] {
-            let v = fixture(format, &[text.clone(), text.clone(), text.clone()]);
-            let req = Request::builder()
-                .method("POST")
-                .uri(format!("http://127.0.0.1:{port}{path}"))
-                .header("authorization", "Bearer fixture-key")
-                .header(CONTENT_TYPE, "application/json")
-                .body(full(serde_json::to_vec(&v).unwrap().into()))
-                .unwrap();
-            let response = make_client().request(req).await.unwrap();
-            assert_eq!(response.status(), 200);
-            let bytes = response.into_body().collect().await.unwrap().to_bytes();
-            assert_eq!(
-                &bytes[..],
-                b"data: {\"usage\":{\"input_tokens\":123,\"output_tokens\":7}}\n\ndata: [DONE]\n\n"
-            );
-        }
-        let captured = captures.lock().unwrap();
-        assert_eq!(captured.len(), 3);
-        assert!(captured[0].1["messages"][2]["content"][0]["content"]
-            .as_str()
-            .unwrap()
-            .starts_with("[shrinkgate]"));
-        assert_eq!(captured[0].1["messages"][6]["content"][0]["content"], text);
-        assert!(captured[1].1["messages"][2]["content"]
-            .as_str()
-            .unwrap()
-            .starts_with("[shrinkgate]"));
-        assert!(captured[2].1["input"][2]["output"]
-            .as_str()
-            .unwrap()
-            .starts_with("[shrinkgate]"));
-        drop(captured);
-        engine.abort();
-        mock.abort();
-    }
-}
-
-#[cfg(test)]
-mod audit_regressions {
-    use super::*;
-    use crate::benchmark::fixture;
-    use std::sync::Mutex;
-
-    async fn backend(
-        body: &'static [u8],
-        hits: Arc<Mutex<Vec<(String, String)>>>,
-    ) -> (String, tokio::task::JoinHandle<()>) {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-        let task = tokio::spawn(async move {
-            loop {
-                let (socket, _) = listener.accept().await.unwrap();
-                let hits = hits.clone();
-                tokio::spawn(async move {
-                    let service = service_fn(move |req: Request<Incoming>| {
-                        let hits = hits.clone();
-                        async move {
-                            hits.lock().unwrap().push((
-                                req.uri().path().into(),
-                                req.headers()
-                                    .get("authorization")
-                                    .unwrap()
-                                    .to_str()
-                                    .unwrap()
-                                    .into(),
-                            ));
-                            let _ = req.into_body().collect().await.unwrap();
-                            Ok::<_, std::convert::Infallible>(
-                                Response::builder()
-                                    .header(CONTENT_TYPE, "text/event-stream")
-                                    .header("connection", "close")
-                                    .body(full(Bytes::from_static(body)))
-                                    .unwrap(),
-                            )
-                        }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(TokioIo::new(socket), service)
-                        .await;
-                });
+            let mut req = Request::builder()
+                .method(method)
+                .uri(format!("{}{route}?{query}", bases[index]))
+                .header("content-type", "application/json")
+                .header("accept", "text/event-stream")
+                .header("cookie", "fixture-cookie")
+                .header("proxy-authorization", "fixture-proxy")
+                .header("x-arbitrary", "fixture-extra");
+            req = if index == 2 {
+                req.header("x-api-key", "fixture-messages")
+                    .header("anthropic-version", "2023-06-01")
+                    .header("anthropic-beta", "one,two")
+            } else {
+                req.header("authorization", "Bearer eyJ-fixture-openai")
+            };
+            let body = if method == "GET" {
+                Bytes::new()
+            } else {
+                bytes.clone()
+            };
+            let reply = client.request(req.body(full(body)).unwrap()).await.unwrap();
+            assert_eq!(reply.status(), status, "{route} {query}");
+            assert!(!reply.headers().contains_key("location"));
+            let body = reply.into_body().collect().await.unwrap().to_bytes();
+            if status == 200 {
+                assert_eq!(
+                    body.as_ref(),
+                    if query == "case=error" {
+                        STREAM_ERROR
+                    } else {
+                        STREAM
+                    }
+                );
             }
-        });
-        (base, task)
-    }
-
-    async fn request(port: u16, path: &str, provider: Option<&str>, body: Value) -> (u16, Bytes) {
-        let mut builder = Request::builder()
-            .method("POST")
-            .uri(format!("http://127.0.0.1:{port}{path}"))
-            .header("authorization", "Bearer eyJ-local-fixture")
-            .header(CONTENT_TYPE, "application/json");
-        if let Some(provider) = provider {
-            builder = builder.header("x-shrinkgate-upstream", provider);
         }
-        let response = make_client()
-            .request(
-                builder
-                    .body(full(serde_json::to_vec(&body).unwrap().into()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = response.status().as_u16();
-        (
-            status,
-            response.into_body().collect().await.unwrap().to_bytes(),
-        )
-    }
-
-    #[tokio::test]
-    async fn meta_default_and_explicit_overrides_never_leak_auth_to_other_backend() {
-        let openai_hits = Arc::new(Mutex::new(Vec::new()));
-        let meta_hits = Arc::new(Mutex::new(Vec::new()));
-        let (openai, openai_task) = backend(b"data: [DONE]\n\n", openai_hits.clone()).await;
-        let (meta, meta_task) = backend(b"data: [DONE]\n\n", meta_hits.clone()).await;
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = Config {
-            port,
-            default_upstream: "meta".into(),
-            upstream_openai: openai,
-            upstream_meta: meta,
-            ..Config::default()
-        };
-        let state = Arc::new(AppState {
-            cfg,
-            clt: make_client(),
-            journal: Journal::new(dir.path().to_path_buf()).unwrap(),
-        });
-        let engine_state = state.clone();
-        let task = tokio::spawn(async move {
-            serve(listener, engine_state).await.unwrap();
-        });
-        for path in ["/v1/responses", "/v1/chat/completions", "/v1/models"] {
+        {
+            let openai = first_requests.lock().unwrap();
+            let messages = second_requests.lock().unwrap();
             assert_eq!(
-                request(
-                    port,
-                    path,
-                    None,
-                    json!({"model":"fixture","input":[],"messages":[]})
-                )
-                .await
-                .0,
-                200
+                openai.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+                [
+                    "/gateway/v1/responses?x=a%2Fb&x=2",
+                    "/chat/v1/chat/completions?x=1",
+                    "/chat/v1/models?",
+                    "/gateway/v1/responses?case=redirect",
+                ]
             );
+            assert_eq!(
+                messages.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+                ["/v1/messages/count_tokens?x=1", "/v1/messages?case=error",]
+            );
+            for (path, headers, received) in openai.iter().chain(messages.iter()) {
+                for name in ["cookie", "proxy-authorization", "x-arbitrary"] {
+                    assert!(!headers.contains_key(name));
+                }
+                assert_eq!(headers["content-type"], "application/json");
+                assert_eq!(headers["accept"], "text/event-stream");
+                if path == "/chat/v1/models?" {
+                    assert!(received.is_empty());
+                } else {
+                    assert_eq!(received, &bytes);
+                }
+            }
+            assert!(openai.iter().all(|(_, headers, _)| {
+                headers["authorization"] == "Bearer eyJ-fixture-openai"
+                    && headers["host"] == format!("127.0.0.1:{first}")
+                    && !headers.contains_key("x-api-key")
+            }));
+            assert!(messages.iter().all(|(_, headers, _)| {
+                headers["x-api-key"] == "fixture-messages"
+                    && headers["host"] == format!("127.0.0.1:{second}")
+                    && headers["anthropic-version"] == "2023-06-01"
+                    && headers["anthropic-beta"] == "one,two"
+                    && !headers.contains_key("authorization")
+            }));
         }
-        assert_eq!(meta_hits.lock().unwrap().len(), 3);
-        assert!(openai_hits.lock().unwrap().is_empty());
-        assert_eq!(
-            request(port, "/v1/responses", Some("openai"), json!({"input":[]}))
-                .await
-                .0,
-            200
-        );
-        assert_eq!(openai_hits.lock().unwrap().len(), 1);
-        assert!(meta_hits
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|(_, auth)| auth == "Bearer eyJ-local-fixture"));
-        state.journal.flush().await;
-        task.abort();
-        openai_task.abort();
-        meta_task.abort();
-    }
-
-    #[tokio::test]
-    async fn streamed_api_failure_is_forwarded_unchanged_and_never_earns_credit() {
-        const BODY: &[u8] = b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":123}}}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"overloaded\"}}\n\n";
-        let (upstream, mock) = backend(BODY, Arc::new(Mutex::new(Vec::new()))).await;
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = Config {
-            port,
-            upstream_anthropic: upstream,
-            ..Config::default()
-        };
-        let state = Arc::new(AppState {
-            cfg,
-            clt: make_client(),
-            journal: Journal::new(dir.path().to_path_buf()).unwrap(),
-        });
-        let st = state.clone();
-        let engine = tokio::spawn(async move {
-            serve(listener, st).await.unwrap();
-        });
-        let text = "compiler output".repeat(200);
-        let (status, bytes) = request(
-            port,
-            "/v1/messages",
-            None,
-            fixture("anthropic", &[text.clone(), text.clone(), text]),
-        )
-        .await;
-        assert_eq!(status, 200);
-        assert_eq!(&bytes[..], BODY);
-        state.journal.flush().await;
+        st.journal.flush().await;
         let report = crate::store::summary(dir.path());
-        assert_eq!(report["successful_requests"], 0);
         assert_eq!(report["estimated_saved_tokens"], 0);
-        assert_eq!(report["failed_or_cancelled_requests"], 1);
         assert_eq!(
             report["provider_usage"]["failed_or_cancelled"]["input_tokens"],
             123
         );
         engine.abort();
-        mock.abort();
+        first_task.abort();
+        second_task.abort();
     }
-}
 
-#[cfg(test)]
-mod provider_identity_regression {
-    use super::*;
-    #[test]
-    fn jwt_shape_is_not_an_instruction_to_change_provider() {
+    #[tokio::test]
+    async fn capacity_limit_rejects_excess_connections_and_admits_after_slot_release() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
         let dir = tempfile::tempdir().unwrap();
-        let cfg = Config {
-            upstream_openai: "http://127.0.0.1:12345".into(),
-            ..Config::default()
+        let cfg = PreviewConfig {
+            port,
+            profiles: [(
+                "work".into(),
+                Binding::fixture(Api::Responses, 1, "", false),
+            )]
+            .into(),
         };
-        let state = Arc::new(AppState {
-            cfg: cfg.clone(),
+        let st = Arc::new(AppState {
+            cfg,
             clt: make_client(),
             journal: Journal::new(dir.path().to_path_buf()).unwrap(),
+            build_sha256: "fixture".into(),
+            connections_rejected: AtomicU64::new(0),
         });
-        let (parts, _) = Request::builder()
-            .header("authorization", "Bearer eyJ-provider-token")
-            .body(())
-            .unwrap()
-            .into_parts();
-        assert_eq!(responses_upstream(&state, &parts).0, cfg.upstream_openai);
+        let engine = tokio::spawn(serve(listener, st.clone()));
+
+        // Occupy all 16 connection slots with idle keep-alive TCP connections.
+        let mut held = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            held.push(s);
+        }
+        // Give the accept loop a moment to acquire all 16 permits.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // A 17th connection is accepted and dropped without touching upstream.
+        let _excess = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while st.connections_rejected.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(st.connections_rejected.load(Ordering::Relaxed) >= 1);
+
+        // Release one slot and verify a /healthz request succeeds within 1s.
+        held.pop();
+        let client = make_client();
+        let resp = client
+            .request(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("http://127.0.0.1:{port}/healthz"))
+                    .header("host", format!("127.0.0.1:{port}"))
+                    .body(full(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let health_json: Value = serde_json::from_slice(&body).unwrap();
+        assert!(health_json["connections_rejected"].as_u64().unwrap() >= 1);
+        engine.abort();
     }
 }

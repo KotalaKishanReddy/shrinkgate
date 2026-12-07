@@ -15,8 +15,8 @@ use std::path::PathBuf;
 
 use crate::config::Config;
 use crate::wire::{
-    ensure_bin, ensure_engine, lookup, lookup_mut, no_other_wires, now_iso, read_json_file,
-    remove_path, restore_written, set_path, wire_state_file, write_json_private,
+    apply_recovery, ensure_bin, ensure_engine, legacy_snapshot, lookup, lookup_mut,
+    manual_recovery, now_iso, read_json_file, recovery_file, set_path, wire_state_file,
 };
 
 const BASE_URL_KEY: &str = "env.ANTHROPIC_BASE_URL";
@@ -220,12 +220,12 @@ pub fn status(cfg: &Config) -> String {
     let path = settings_path();
     let state = read_json_file(&wire_state_file("claude"));
     let mut lines = Vec::new();
-    match std::fs::read_to_string(&path)
+    let current_settings = std::fs::read_to_string(&path)
         .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-    {
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    match &current_settings {
         Some(settings) => {
-            let base = lookup(&settings, BASE_URL_KEY)
+            let base = lookup(settings, BASE_URL_KEY)
                 .and_then(Value::as_str)
                 .unwrap_or("");
             match &state {
@@ -234,12 +234,10 @@ pub fn status(cfg: &Config) -> String {
                         .get("written")
                         .and_then(|w| w.get(BASE_URL_KEY))
                         .is_some()
-                        && lookup(&settings, BASE_URL_KEY)
+                        && lookup(settings, BASE_URL_KEY)
                             == st.get("written").and_then(|w| w.get(BASE_URL_KEY)) =>
                 {
-                    lines.push(format!(
-                        "claude: connected through the ShrinkGate engine at {base}"
-                    ));
+                    lines.push("claude: connected through the recorded ShrinkGate route".into());
                 }
                 Some(st)
                     if st
@@ -253,22 +251,25 @@ pub fn status(cfg: &Config) -> String {
                     lines.push("claude: settings.json no longer matches what ShrinkGate wrote. Run `shrinkgate uninstall claude` to restore.".into());
                 }
                 None if !base.is_empty() && is_our_url(base, &cfg.engine_url()) => {
-                    lines.push(format!(
-                        "claude: ANTHROPIC_BASE_URL points at {base} (not connected by ShrinkGate)"
-                    ));
+                    lines.push(
+                        "claude: loopback ANTHROPIC_BASE_URL is not managed by ShrinkGate".into(),
+                    );
                 }
                 None if !base.is_empty() => {
-                    lines.push(format!(
-                        "claude: ANTHROPIC_BASE_URL points at {base} (not ShrinkGate)"
-                    ));
+                    lines.push("claude: external ANTHROPIC_BASE_URL is configured".into());
                 }
                 None => lines.push("claude: not connected (no ANTHROPIC_BASE_URL)".into()),
             }
         }
         None => lines.push(format!("claude: no settings file at {path:?}")),
     }
-    if let Some(st) = &state {
-        if st.get("lean").and_then(Value::as_bool).unwrap_or(false) {
+    if let (Some(settings), Some(st)) = (&current_settings, &state) {
+        let written = st.get("written");
+        if st.get("lean").and_then(Value::as_bool).unwrap_or(false)
+            && written
+                .and_then(|w| w.get(LEAN_KEY))
+                .is_some_and(|v| lookup(settings, LEAN_KEY) == Some(v))
+        {
             lines.push(format!(
                 "claude: keep sessions lean on (auto-compact window {LEAN_WINDOW})"
             ));
@@ -277,6 +278,9 @@ pub fn status(cfg: &Config) -> String {
             .get("statusline")
             .and_then(Value::as_bool)
             .unwrap_or(false)
+            && written
+                .and_then(|w| w.get("statusLine"))
+                .is_some_and(|v| lookup(settings, "statusLine") == Some(v))
         {
             lines.push("claude: statusline wired".into());
         }
@@ -284,237 +288,198 @@ pub fn status(cfg: &Config) -> String {
     lines.join("\n")
 }
 
-pub fn uninstall(_cfg: &Config) -> anyhow::Result<bool> {
-    let state_file = wire_state_file("claude");
-    let Some(state) = crate::wire::read_state("claude")? else {
-        println!("Not connected by ShrinkGate. Nothing to restore for Claude Code.");
-        return Ok(true);
+pub fn recover(lean_only: bool) -> anyhow::Result<()> {
+    let Some(state) = legacy_snapshot("claude")? else {
+        println!("No legacy Claude snapshot; settings kept.");
+        return Ok(());
     };
     let path = settings_path();
-    let mut settings = match std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-    {
-        Some(v) => v,
-        None => {
-            println!("settings.json is unreadable; it was not modified.");
-            return Ok(false);
-        }
+    let snapshot_path = wire_state_file("claude");
+    let (Some(written), Some(previous)) =
+        (state["written"].as_object(), state["previous"].as_object())
+    else {
+        return Err(manual_recovery(
+            &snapshot_path,
+            "invalid Claude recovery maps",
+        ));
     };
-
-    let mut leftovers = restore_written(&mut settings, &state);
-
-    // Legacy snapshots cannot prove ownership when SessionStart already existed.
-    let hook_owned = state
-        .pointer("/hook/added")
-        .and_then(Value::as_bool)
-        .unwrap_or_else(|| {
-            state
-                .pointer("/hook/session_start_existed")
-                .and_then(Value::as_bool)
-                == Some(false)
-        });
-    if state.pointer("/hook/entry").is_some()
-        && state.pointer("/hook/added").is_none()
-        && !hook_owned
+    if lean_only && !written.contains_key(LEAN_KEY) {
+        return Ok(());
+    }
+    let raw = recovery_file(&path)
+        .ok()
+        .flatten()
+        .ok_or_else(|| manual_recovery(&path, "settings are missing, unreadable or unsafe"))?;
+    let before = crate::wire::parse_json_no_duplicates(&raw)
+        .ok()
+        .filter(Value::is_object)
+        .ok_or_else(|| manual_recovery(&path, "expected a JSON settings object"))?;
+    let mut restored = before.clone();
+    let mut unresolved = Vec::new();
+    if !lean_only
+        && written.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                BASE_URL_KEY | TOOL_SEARCH_KEY | LEAN_KEY | "statusLine"
+            )
+        })
     {
-        eprintln!("shrinkgate: legacy hook ownership is uncertain; SessionStart entry kept for manual review");
+        unresolved.push("unrecognized setting in snapshot");
     }
-    if let Some(entry) = state.pointer("/hook/entry").filter(|_| hook_owned) {
-        if let Some(arr) =
-            lookup_mut(&mut settings, "hooks.SessionStart").and_then(Value::as_array_mut)
-        {
-            let before = arr.len();
-            arr.retain(|e| {
-                serde_json::to_string(e).ok().as_deref()
-                    != serde_json::to_string(entry).ok().as_deref()
-            });
-            if arr.len() == before {
-                leftovers.push("hooks.SessionStart (entry not found)".into());
-            }
-            if arr.is_empty()
-                && state
-                    .pointer("/hook/session_start_existed")
-                    .and_then(Value::as_bool)
-                    != Some(true)
-            {
-                remove_path(&mut settings, "hooks.SessionStart");
-            }
+    for key in [BASE_URL_KEY, TOOL_SEARCH_KEY, LEAN_KEY, "statusLine"] {
+        if lean_only && key != LEAN_KEY {
+            continue;
         }
-        if state.pointer("/hook/existed").and_then(Value::as_bool) != Some(true)
-            && lookup(&settings, "hooks")
-                .and_then(Value::as_object)
-                .map(|o| o.is_empty())
-                .unwrap_or(false)
-        {
-            remove_path(&mut settings, "hooks");
+        let Some(managed) = written.get(key) else {
+            continue;
+        };
+        let valid_managed = match key {
+            BASE_URL_KEY => managed
+                .as_str()
+                .and_then(|url| url.strip_prefix("http://127.0.0.1:"))
+                .and_then(|port| port.parse::<u16>().ok())
+                .is_some_and(|port| port != 0),
+            TOOL_SEARCH_KEY => managed == "true",
+            LEAN_KEY => managed == LEAN_WINDOW,
+            "statusLine" => managed.as_object().is_some_and(|obj| {
+                obj.len() == 2
+                    && obj.get("type").and_then(Value::as_str) == Some("command")
+                    && obj
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .is_some_and(|cmd| is_shrinkgate_command(cmd, " statusline"))
+            }),
+            _ => unreachable!(),
+        };
+        let original = previous.get(key).filter(|value| !value.is_null());
+        match (lookup(&before, key), original) {
+            (current, Some(old)) if valid_managed && current == Some(old) => {}
+            (current, Some(old)) if valid_managed && current == Some(managed) => {
+                set_path(&mut restored, key, old.clone());
+            }
+            _ => unresolved.push(key),
         }
     }
-
-    crate::wire::atomic_write(
-        &path,
-        (serde_json::to_string_pretty(&settings)? + "\n").as_bytes(),
-    )?;
-    if !leftovers.is_empty() {
-        let mut remaining = state.clone();
-        remaining["written"]
-            .as_object_mut()
-            .unwrap()
-            .retain(|k, _| leftovers.contains(k));
-        remaining.as_object_mut().unwrap().remove("hook");
-        write_json_private(&state_file, &remaining)?;
-        println!(
-            "Changed settings kept; recovery state retained: {}",
-            leftovers.join(", ")
+    if !lean_only && !recover_hook(&mut restored, state.get("hook")) {
+        unresolved.push("hooks.SessionStart");
+    }
+    if restored != before {
+        anyhow::ensure!(
+            legacy_snapshot("claude")?.as_ref() == Some(&state),
+            manual_recovery(&snapshot_path, "snapshot changed during recovery")
         );
-        return Ok(false);
+        apply_recovery(
+            &path,
+            &raw,
+            Some(&(serde_json::to_string_pretty(&restored)? + "\n")),
+        )?;
     }
-    let _ = std::fs::remove_file(&state_file);
-
-    let mut kept_service = false;
-    if no_other_wires(Some("claude")) {
-        crate::wire::systemd::remove();
-    } else {
-        kept_service = true;
+    anyhow::ensure!(
+        unresolved.is_empty(),
+        manual_recovery(
+            &path,
+            &format!("unresolved Claude settings: {}", unresolved.join(", "))
+        )
+    );
+    if lean_only {
+        println!("Claude compact-window recovery verified; snapshot kept.");
     }
+    Ok(())
+}
 
-    if leftovers.is_empty() {
-        println!("Restored Claude Code settings. Start a new session.");
-        if kept_service {
-            println!("The engine service stays (Codex/OpenCode still wired to it).");
-        }
-        Ok(true)
+fn is_shrinkgate_command(cmd: &str, suffix: &str) -> bool {
+    let Some(exe_part) = cmd.strip_suffix(suffix) else {
+        return false;
+    };
+    let trimmed = exe_part.trim();
+    let unquoted = if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+    {
+        &trimmed[1..trimmed.len() - 1]
     } else {
-        println!("Left alone because they changed since connect:");
-        for l in leftovers {
-            println!("  - {l}");
+        trimmed
+    };
+    matches!(
+        unquoted.rsplit(['/', '\\']).next(),
+        Some("shrinkgate" | "shrinkgate.exe")
+    )
+}
+
+fn hook_commands(entry: &Value) -> impl Iterator<Item = &str> {
+    entry["hooks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|hook| hook["command"].as_str())
+}
+
+fn recover_hook(settings: &mut Value, hook: Option<&Value>) -> bool {
+    let Some(hook) = hook else { return true };
+    match hook.get("added") {
+        Some(Value::Bool(false)) => return true,
+        Some(Value::Bool(true)) => {}
+        None if hook["session_start_existed"] == false => {}
+        _ => return false,
+    }
+    let entry = &hook["entry"];
+    let Some(command) = hook_commands(entry).next() else {
+        return false;
+    };
+    if !is_shrinkgate_command(command, " serve --ensure")
+        || *entry != json!({"hooks":[{"type":"command","command":command}]})
+    {
+        return false;
+    }
+    let Some(executable_invocation) = command.strip_suffix(" serve --ensure") else {
+        return false;
+    };
+    if settings
+        .get("hooks")
+        .is_some_and(|value| !value.is_object())
+    {
+        return false;
+    }
+    let Some(session_start) = lookup_mut(settings, "hooks.SessionStart") else {
+        return true;
+    };
+    let Some(entries) = session_start.as_array_mut() else {
+        return false;
+    };
+    let exact_matches = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, current)| *current == entry)
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    let has_recognizable_edit = entries.iter().any(|current| {
+        current != entry
+            && hook_commands(current).any(|cur| {
+                cur == executable_invocation
+                    || cur.starts_with(&format!("{executable_invocation} "))
+            })
+    });
+    if has_recognizable_edit {
+        return false;
+    }
+    match exact_matches.as_slice() {
+        [] => true,
+        [index] => {
+            entries.remove(*index);
+            true
         }
-        Ok(false)
+        _ => false,
     }
 }
 
-/// lean on/off/status: only the auto-compact window.
-pub fn lean(action: &str, force: bool) -> anyhow::Result<i32> {
-    let state_file = wire_state_file("claude");
-    let path = settings_path();
-    match action {
-        "status" => {
-            let settings = read_json_file(&path).unwrap_or(json!({}));
-            let cur = lookup(&settings, LEAN_KEY).and_then(Value::as_str);
-            match cur {
-                Some(LEAN_WINDOW) => {
-                    let wired = read_json_file(&state_file)
-                        .map(|s| s.get("lean").and_then(Value::as_bool).unwrap_or(false))
-                        .unwrap_or(false);
-                    println!(
-                        "lean: on{} ({LEAN_WINDOW} tokens)",
-                        if wired {
-                            ""
-                        } else {
-                            " (set outside ShrinkGate)"
-                        }
-                    );
-                }
-                Some(other) => println!("lean: window set to {other:?} outside ShrinkGate (kept)"),
-                None => println!("lean: off (no window set)"),
-            }
-            Ok(0)
+pub fn lean_status() {
+    let configured = read_json_file(&settings_path())
+        .is_some_and(|settings| lookup(&settings, LEAN_KEY).is_some());
+    println!(
+        "lean: {}",
+        if configured {
+            "custom window configured"
+        } else {
+            "no custom window found"
         }
-        "on" | "off" => {
-            let mut settings: Value = match crate::wire::read_optional(&path)? {
-                Some(text) => serde_json::from_str(&text)?,
-                None => json!({}),
-            };
-            anyhow::ensure!(
-                settings.is_object() && settings.get("env").is_none_or(Value::is_object),
-                "settings and env must be JSON objects"
-            );
-            let mut state = crate::wire::read_state("claude")?.unwrap_or(json!({
-                "version": 1, "written": {}, "previous": {},
-                "connected_at": now_iso(),
-            }));
-            if action == "on" {
-                let cur = lookup(&settings, LEAN_KEY)
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if !cur.is_empty() && cur != LEAN_WINDOW && !force {
-                    return Err(refuse(
-                        "CLAUDE_CODE_AUTO_COMPACT_WINDOW is set to your own value; add --force to replace it",
-                    ));
-                }
-                let prev = lookup(&settings, LEAN_KEY).cloned().unwrap_or(Value::Null);
-                if !state
-                    .get("written")
-                    .map(|w| w.get(LEAN_KEY).is_some())
-                    .unwrap_or(false)
-                {
-                    state
-                        .as_object_mut()
-                        .unwrap()
-                        .entry("previous")
-                        .or_insert(json!({}))
-                        .as_object_mut()
-                        .unwrap()
-                        .insert(LEAN_KEY.to_string(), prev);
-                    state
-                        .as_object_mut()
-                        .unwrap()
-                        .entry("written")
-                        .or_insert(json!({}))
-                        .as_object_mut()
-                        .unwrap()
-                        .insert(LEAN_KEY.to_string(), Value::String(LEAN_WINDOW.into()));
-                }
-                set_path(&mut settings, LEAN_KEY, Value::String(LEAN_WINDOW.into()));
-                state
-                    .as_object_mut()
-                    .unwrap()
-                    .insert("lean".into(), Value::Bool(true));
-                crate::wire::persist_connection(
-                    "claude",
-                    &path,
-                    &(serde_json::to_string_pretty(&settings)? + "\n"),
-                    &state,
-                )?;
-                println!("lean: on (auto-compact window {LEAN_WINDOW} tokens). Start a new Claude Code session.");
-            } else {
-                let mut only_lean = state.clone();
-                only_lean["written"]
-                    .as_object_mut()
-                    .unwrap()
-                    .retain(|k, _| k == LEAN_KEY);
-                let leftovers = restore_written(&mut settings, &only_lean);
-                anyhow::ensure!(
-                    leftovers.is_empty(),
-                    "lean setting changed externally; backup retained"
-                );
-                state
-                    .as_object_mut()
-                    .unwrap()
-                    .insert("lean".into(), Value::Bool(false));
-                if let Some(w) = state
-                    .as_object_mut()
-                    .unwrap()
-                    .get_mut("written")
-                    .and_then(Value::as_object_mut)
-                {
-                    w.remove(LEAN_KEY);
-                }
-                if let Some(previous) = state.get_mut("previous").and_then(Value::as_object_mut) {
-                    previous.remove(LEAN_KEY);
-                }
-                crate::wire::persist_connection(
-                    "claude",
-                    &path,
-                    &(serde_json::to_string_pretty(&settings)? + "\n"),
-                    &state,
-                )?;
-                println!("lean: off. Start a new Claude Code session.");
-            }
-            Ok(0)
-        }
-        _ => Err(anyhow::anyhow!(
-            "unknown lean action: {action} (use on|off|status)"
-        )),
-    }
+    );
 }

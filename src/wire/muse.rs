@@ -75,9 +75,12 @@ pub fn status() -> String {
     }
 }
 
-pub fn uninstall() -> anyhow::Result<bool> {
+pub fn uninstall() -> anyhow::Result<()> {
     let env_file = paths::config_dir().join("muse.env");
-    let _ = std::fs::remove_file(&env_file);
-    println!("Removed the Muse helper env file (Muse's own config was never touched).");
-    Ok(true)
+    // The legacy Muse writer never recorded ownership.
+    if !matches!(std::fs::symlink_metadata(&env_file), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        anyhow::bail!("{}: helper ownership is unverified; start a new Muse session without sourcing this file or passing its base-URL override", env_file.display());
+    }
+    Ok(())
 }
