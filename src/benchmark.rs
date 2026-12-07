@@ -1,5 +1,8 @@
 //! Reproducible local transformation measurements; never makes network calls.
-use crate::{config::Config, shrink};
+use crate::{
+    config::{Api, Config},
+    shrink,
+};
 use serde_json::{json, Value};
 use std::{path::PathBuf, time::Instant};
 
@@ -36,7 +39,7 @@ pub(crate) fn fixture(format: &str, texts: &[String]) -> Value {
     }
 }
 
-pub fn run(input: Option<PathBuf>, iterations: usize) -> anyhow::Result<()> {
+pub fn run(input: Option<PathBuf>, api: Option<Api>, iterations: usize) -> anyhow::Result<()> {
     let fixtures = if let Some(path) = input {
         anyhow::ensure!(
             std::fs::metadata(&path)?.len() <= 16 << 20,
@@ -44,6 +47,7 @@ pub fn run(input: Option<PathBuf>, iterations: usize) -> anyhow::Result<()> {
         );
         vec![(
             "custom".to_string(),
+            api.ok_or_else(|| anyhow::anyhow!("--input requires --api"))?,
             serde_json::from_slice(&std::fs::read(path)?)?,
         )]
     } else {
@@ -65,26 +69,31 @@ pub fn run(input: Option<PathBuf>, iterations: usize) -> anyhow::Result<()> {
             ("short", vec!["ok".into(), "ok".into(), "ok".into()]),
         ];
         let mut fixtures = Vec::new();
-        for format in ["anthropic", "chat", "responses"] {
+        for (format, api) in [
+            ("anthropic", Api::Messages),
+            ("chat", Api::Chat),
+            ("responses", Api::Responses),
+        ] {
             for (name, texts) in &scenarios {
-                fixtures.push((format!("{format}/{name}"), fixture(format, texts)));
+                fixtures.push((format!("{format}/{name}"), api, fixture(format, texts)));
             }
         }
         fixtures
     };
-    let cfg = Config::default();
+    let cfg = Config {
+        shrink: true,
+        ..Config::default()
+    };
     let mut results = Vec::new();
-    for (name, body) in fixtures {
-        let format = if body.get("input").is_some() {
-            "responses"
-        } else if body.get("max_tokens").is_some() {
-            "anthropic"
-        } else {
-            "chat"
+    for (name, api, body) in fixtures {
+        let field = match api {
+            Api::Responses => "input",
+            Api::Messages | Api::Chat => "messages",
         };
         anyhow::ensure!(
-            body.get("input").is_some() || body.get("messages").is_some(),
-            "fixture must contain input or messages"
+            body.get(field).is_some_and(Value::is_array),
+            "fixture must contain a {field} array for {}",
+            api.name()
         );
         let original = serde_json::to_vec(&body)?.len();
         let mut sent = 0;
@@ -93,10 +102,10 @@ pub fn run(input: Option<PathBuf>, iterations: usize) -> anyhow::Result<()> {
         for _ in 0..iterations {
             let mut v = body.clone();
             let now = Instant::now();
-            let stat = match format {
-                "anthropic" => shrink::anthropic::transform(&mut v, &cfg),
-                "responses" => shrink::responses::transform(&mut v, &cfg),
-                _ => shrink::openai::transform(&mut v, &cfg),
+            let stat = match api {
+                Api::Messages => shrink::anthropic::transform(&mut v, &cfg),
+                Api::Responses => shrink::responses::transform(&mut v, &cfg),
+                Api::Chat => shrink::openai::transform(&mut v, &cfg),
             };
             let out = serde_json::to_vec(&v)?;
             micros.push(now.elapsed().as_micros());

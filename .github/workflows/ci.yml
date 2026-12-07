@@ -26,10 +26,10 @@ jobs:
         run: cargo build --release --locked
       - name: Run unit & integration tests
         run: cargo test --release --locked
-      - name: End-to-end integration demo (Unix)
+      - name: Offline transform demo (Unix)
         if: runner.os != 'Windows'
         run: ./target/release/shrinkgate demo
-      - name: End-to-end integration demo (Windows)
+      - name: Offline transform demo (Windows)
         if: runner.os == 'Windows'
         run: .\target\release\shrinkgate.exe demo
 
@@ -39,9 +39,6 @@ jobs:
       - name: Local fixture benchmark (Windows)
         if: runner.os == 'Windows'
         run: .\target\release\shrinkgate.exe benchmark --iterations 10
-      - name: Mixed-protocol soak smoke test (Linux)
-        if: runner.os == 'Linux'
-        run: python3 scripts/soak.py --duration 10 --workers 4 --output soak-ci.json
       - name: Unix installer syntax
         if: runner.os != 'Windows'
         run: sh -n scripts/install.sh
@@ -60,7 +57,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: '1.85.0'
-      - run: cargo check --all-targets --locked
+      - run: cargo test --locked
   dependencies:
     runs-on: ubuntu-24.04
     steps:

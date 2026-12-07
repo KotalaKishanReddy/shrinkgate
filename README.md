@@ -2,151 +2,113 @@
 
 # ShrinkGate
 
-**A little less context. A little more breathing room.**
+**Provider-bound local gateway for coding agents — Linux x86-64 foreground preview.**
 
-A local Rust gateway that removes repeated tool output from coding-agent requests.
+[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-ea6344?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org) [![CI](https://github.com/KotalaKishanReddy/shrinkgate/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/KotalaKishanReddy/shrinkgate/actions/workflows/ci.yml) [![Platform](https://img.shields.io/badge/platform-Linux%20x86--64%20preview-blue?style=flat-square)](docs/COMPATIBILITY.md) [![License](https://img.shields.io/badge/license-Apache--2.0-2ea44f?style=flat-square)](LICENSE)
 
-[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-ea6344?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org) [![Crates.io](https://img.shields.io/crates/v/shrinkgate?style=flat-square&color=fc8d62&logo=rust)](https://crates.io/crates/shrinkgate) [![CI](https://github.com/KotalaKishanReddy/shrinkgate/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/KotalaKishanReddy/shrinkgate/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/KotalaKishanReddy/shrinkgate?style=flat-square&color=58a6ff&logo=github)](https://github.com/KotalaKishanReddy/shrinkgate/releases) [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue?style=flat-square)](https://github.com/KotalaKishanReddy/shrinkgate) [![License](https://img.shields.io/badge/license-Apache--2.0-2ea44f?style=flat-square)](LICENSE)
-
-[Get started](#get-started) · [See the demo](#see-it-work) · [Test results](#tested-not-assumed) · [Contribute](CONTRIBUTING.md)
+[Quick start](#quick-start) · [How it works](#how-it-works) · [Verification](#verification) · [CLI](#cli-reference) · [Security](SECURITY.md)
 
 <img src="docs/banner.svg" alt="Less repetition. More room to build. Earlier duplicate outputs become hash stubs; the latest identical copy stays verbatim." width="100%">
 
 </div>
 
-Read a file twice. Re-run the same compiler command. When identical output appears multiple times **inside one request**, ShrinkGate trims the earlier copies and keeps the latest identical copy intact.
-
-| Small footprint | Conservative defaults | Yours to inspect |
-| :--- | :--- | :--- |
-| Stateless deduplication in a local Rust process. | Tool outputs only; instructions, reasoning and media stay protected. | No telemetry. Preview changes, inspect statistics, and undo the connection. |
-
-## Get started
-
 > [!IMPORTANT]
-> The hardening and new commands on `main` are **unreleased**. Build from source to use the workflow below (requires **Rust 1.85+**). Published crates, binaries and containers still track their release tags.
+> **Linux x86-64 foreground preview (bypass-only):** This preview forwards accepted request bodies unchanged (`shrink = false`), binds each local endpoint to one explicit provider profile, and refuses managed `connect`, `lean on`, `uninstall --purge`, and `serve --ensure` before touching agent settings or services. macOS, Windows, container, crates.io, and opt-in request shrinking remain deferred.
+
+| Explicit bindings | Bypass-first safety | Local & recoverable |
+| :--- | :--- | :--- |
+| One local `/p/<binding-id>` URL maps to one API family, HTTPS origin, and auth policy. | Request bytes are preserved verbatim in preview; WebPKI TLS verification is never weakened. | No telemetry or prompt logging. Legacy `v1` snapshots can be safely recovered without gateway TOML. |
+
+## Quick start
+
+### 1. Build or extract into a fresh directory
+
+From source (Rust `1.85.0+`):
 
 ```sh
-git clone https://github.com/KotalaKishanReddy/shrinkgate.git
-cd shrinkgate
-cargo install --path . --locked
-
-shrinkgate demo                     # Local fixture; no API keys
-shrinkgate connect claude --dry-run  # Inspect the proposed settings
-shrinkgate connect claude            # Or: codex / opencode
-shrinkgate doctor
+cargo build --locked --release
+./target/release/shrinkgate --version
+./target/release/shrinkgate demo
 ```
 
-Start a new agent session after connecting. Keep using your agent's own authentication. To undo the change: `shrinkgate uninstall claude`.
-
-<details>
-<summary><strong>Install a published release instead</strong> — Cargo, verified binaries, Windows</summary>
-
-Released commands may differ from the current source documentation. Read the matching [release notes](https://github.com/KotalaKishanReddy/shrinkgate/releases).
+Or from a staged/promoted Linux archive (`shrinkgate-v<version>-x86_64-linux.tar.gz`), verify `SHA256SUMS` and extract into a **new, isolated directory** (do not overwrite an existing managed installation):
 
 ```sh
-cargo install shrinkgate --locked
+sha256sum -c SHA256SUMS
+mkdir -p ~/shrinkgate-preview
+tar -xzf shrinkgate-v<version>-x86_64-linux.tar.gz -C ~/shrinkgate-preview
+~/shrinkgate-preview/shrinkgate --version
 ```
 
-For a prebuilt binary without Rust or root access, download and inspect the installer, then run it:
+### 2. Configure an isolated preview profile
+
+Use a separate config and state directory (`XDG_CONFIG_HOME`, `XDG_STATE_HOME`) so any existing setup stays untouched:
+
+```toml
+# $XDG_CONFIG_HOME/shrinkgate/config.toml
+port = 18793
+
+[profiles.work]
+api = "responses" # "responses" | "chat" | "messages"
+origin = "https://api.example.test"
+upstream_prefix = ""
+shrink = false
+```
+
+### 3. Start, verify, and point a disposable session
 
 ```sh
-curl --proto '=https' --tlsv1.2 -fsSLo install-shrinkgate.sh \
-  https://raw.githubusercontent.com/KotalaKishanReddy/shrinkgate/main/scripts/install.sh
-sh install-shrinkgate.sh
-# Optional: SHRINKGATE_VERSION=v0.1.2 sh install-shrinkgate.sh
+shrinkgate serve
 ```
 
-Windows x64 (PowerShell):
+In a second terminal, verify the running executable digest, binding ID, and bypass mode before sending any credential:
 
-```powershell
-Invoke-WebRequest https://raw.githubusercontent.com/KotalaKishanReddy/shrinkgate/main/scripts/install.ps1 -OutFile install-shrinkgate.ps1
-# Inspect the script, then:
-./install-shrinkgate.ps1
+```sh
+shrinkgate doctor --profile work
+shrinkgate env --profile work
 ```
 
-Installers verify the matching archive's SHA-256 checksum **before extraction**. Checksums detect corrupt downloads; they are not independent publisher signatures. [Manual downloads](https://github.com/KotalaKishanReddy/shrinkgate/releases).
+Point a disposable API-key client session at the printed `http://127.0.0.1:<port>/p/<binding-id>` URL. Clients that strip `/p/<binding-id>` or require account sign-in should stay direct. Stop the foreground gateway with `Ctrl+C` or `SIGTERM` when done.
 
-</details>
-
-## See it work
-
-![Recorded three-turn local demo: fresh output, repeated output, changed file](docs/demo.svg)
-
-[Replay the recording](docs/demo.cast) with `asciinema play docs/demo.cast`. Playback is paced for readability; the fixture runs locally without provider credentials.
+## How it works
 
 ```text
-Coding agent ──► ShrinkGate · 127.0.0.1:18793 ──► Your model provider
-                       earlier duplicates → hash stubs
-                       latest identical copy → unchanged
+Disposable client ──► 127.0.0.1:<port>/p/<binding-id>/... ──► Verified HTTPS origin
+  (owns API key)        validates binding & route;             (one bound provider)
+                        preserves body bytes in preview
 ```
 
-**History replay alone creates no savings.** If a payload appears only once in the current request, it stays intact. The shrink pass does not remove a sole copy because it was sent on a previous turn.
+- **No implicit routing:** Requests without a valid `/p/<binding-id>` prefix, or with mismatched Host/Origin headers, fail locally (`403`/`404`).
+- **Offline transform fixture:** `shrinkgate demo` and `shrinkgate benchmark` run local synthetic deduplication fixtures (earlier duplicate tool outputs replaced by hash stubs while keeping the latest copy verbatim). Live preview forwarding keeps `shrink = false`.
+- **Operational accounting:** Local journals (`usage.jsonl`, rotated at 8 MiB to `usage.previous.jsonl`) record status, latency, stream outcome, and observed provider usage without storing prompts or credentials. Count-only (`/v1/messages/count_tokens`) and `/v1/models` calls earn no inference credit; missing usage stays `null`, never `0`.
 
-## Measure your workload
+## Verification
 
-```sh
-shrinkgate benchmark --iterations 500
-shrinkgate benchmark --input private-request.json
-shrinkgate stats --json
-```
-
-The built-in fixtures include repeated output, unique output, changed files and short messages. Local counters estimate tokens as candidate UTF-8 bytes ÷ 4; provider usage is reported separately.
-
-**Smaller requests do not automatically mean a smaller bill.** Rewriting can invalidate provider prompt caches, change model interpretation, or affect latency. No universal savings percentage or unchanged-behavior guarantee is claimed.
-
-[Benchmark results](docs/benchmark.json) · [How to measure real savings](docs/BENCHMARKS.md) · [Validation report](docs/VALIDATION.md)
-
-## Tested, not assumed
-
-The [follow-up audit fixes](docs/AUDIT-FIXES.md) cover provider routing, settings/service ownership, stream outcomes, diagnostics and bounded journaling.
-
-| Check | Evidence and boundary |
-| :--- | :--- |
-| Linux · macOS · Windows | [CI](https://github.com/KotalaKishanReddy/shrinkgate/actions/workflows/ci.yml): build, lint, protocol and recovery tests |
-| Installed Codex client | `0.167.0-alpha.4`: local Responses fixture, streaming, dummy-auth forwarding, 401 failure and config restoration verified |
-| Extended gateway run | A bounded Linux soak covers three API formats, long request histories, errors, cancellation and restart; [recorded results](docs/VALIDATION.md) |
-| Live ChatGPT authentication | Blocked: the available sign-in returns HTTP 401 even without ShrinkGate |
-| Real billed savings | Blocked: no metered provider credentials; local byte estimates are not a substitute |
-
-A client passing a local fixture does not certify its live provider or every agent feature. [Exact coverage and release gates →](docs/COMPATIBILITY.md)
-
-## Bring your agent
-
-| Agent | Connect | Notes |
+| Surface | Status | Scope & boundary |
 | :--- | :--- | :--- |
-| **Claude Code** | `shrinkgate connect claude` | Messages API; optional `--lean` and `--statusline`; live authentication unverified |
-| **Codex** | `shrinkgate connect codex` | Responses API; `--env-key OPENAI_API_KEY` for API-key mode; live sign-in currently blocked |
-| **OpenCode** | `shrinkgate connect opencode` | Adds providers; select a `shrinkgate/` model; explicit Meta/Zen routing |
-| **Other HTTP clients** | `shrinkgate env` | Messages, Chat Completions and Responses; HTTP/SSE, no WebSockets |
+| Rust `1.85.0` locked suite | Passing | Unit, CLI, audit regression, capacity-limit, and untrusted-TLS rejection tests (`cargo test --locked`) |
+| Loopback preview soak | Passing | Mixed-profile readiness, 16-slot capacity rejection, RSS tracking, and clean `SIGTERM` shutdown (`scripts/soak.py`) |
+| Exact-byte staging & promotion | Configured | Non-publishing `stage.yml` (`workflow_dispatch`) + environment-gated `promote.yml` for `x86_64-unknown-linux-gnu` |
+| Live provider / billed savings | Not claimed | Requires owner-authorized live baseline and metered trials ([compatibility gates](docs/COMPATIBILITY.md)) |
 
-Muse is an experimental helper, not a verified integration. It requires `default_upstream = "meta"`. See [compatibility notes](docs/COMPATIBILITY.md).
+See [OPERATIONS.md](docs/OPERATIONS.md), [VALIDATION.md](docs/VALIDATION.md), and [BENCHMARKS.md](docs/BENCHMARKS.md) for route limits, recovery rules, and benchmark methodology.
 
-<details>
-<summary><strong>CLI reference</strong></summary>
+## CLI reference
 
 | Command | Purpose |
 | :--- | :--- |
-| `serve [--port N] [--no-shrink]` | Foreground gateway; bypass mode preserves request body bytes |
-| `connect <agent> [--dry-run] [--no-service]` | Preview or connect, with a saved recovery snapshot |
-| `uninstall <agent>` | Restore managed settings while preserving external edits |
-| `doctor` | Check local identity, version, configuration and wiring |
-| `status [agent]` / `stats [--json]` | Wiring, estimated reductions, provider usage and failed attempts |
-| `demo` / `benchmark` | Offline proxy demo and transformation measurements |
-| `lean on\|off\|status` | Optional Claude compaction setting |
-| `env` / `config` / `statusline` | Manual routing, resolved options and terminal summary |
-
-</details>
+| `serve [--port N] [--quiet]` | Run the foreground loopback gateway (`Ctrl+C` / `SIGTERM` graceful drain) |
+| `env --profile <name> [--port N]` | Print the canonical `/p/<binding-id>` base URLs for a configured profile |
+| `doctor --profile <name> [--port N]` | Credential-free preflight checking executable SHA-256, binding, and bypass mode |
+| `uninstall <agent>` | Settings-only recovery from verified legacy `v1` snapshots (`claude`, `codex`, `opencode`, `muse`) |
+| `lean off \| status` | Recover or inspect the legacy Claude auto-compact window setting |
+| `status` / `stats [--json]` | Inspect wiring state and retained journal summary |
+| `config` | Print resolved preview configuration |
+| `demo` / `benchmark` | Run offline synthetic deduplication demo and latency/size benchmarks |
+| `connect` / `lean on` / `serve --ensure` / `--purge` | Refused before any file write, service action, or process launch in this preview |
 
 ## Local by design
 
-ShrinkGate binds loopback and forwards requests to your configured provider. It adds no telemetry or extra forwarding destination. It is intended for a trusted, single-user workstation.
+ShrinkGate listens only on `127.0.0.1` for single-user workstation use, adds no telemetry, and never logs request bodies or API keys. Legacy recovery snapshots can contain pre-existing user settings; ShrinkGate keeps them private (`0600`) and redacts values from diagnostics.
 
-Prompts and auth headers are not journaled. Usage metadata stays local. Observed usage from failed or cancelled requests remains visible separately from estimated reductions. Recovery snapshots can contain secrets already present in your agent settings; protect them and avoid sharing dry-run output.
-
-[Configuration, limits & Docker](docs/OPERATIONS.md) · [Security & privacy](SECURITY.md) · [Audit findings](docs/AUDIT.md)
-
----
-
-**Help make the next release dependable.** Share a sanitized compatibility report, contribute a realistic fixture, or pick a task from the [roadmap](docs/ROADMAP.md). If ShrinkGate helps your workflow, a star helps others find it.
-
-<sub>Apache-2.0 · Not affiliated with Anthropic, OpenAI, Meta, or Context Shrink LLC.</sub>
+<sub>Apache-2.0 · [CHANGELOG](CHANGELOG.md) · [SECURITY](SECURITY.md) · Not affiliated with Anthropic, OpenAI, Meta, or Context Shrink LLC.</sub>

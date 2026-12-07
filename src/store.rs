@@ -31,7 +31,7 @@ pub fn fingerprint(parts: &[&[u8]]) -> String {
 }
 
 /// Lowercase hex of the full digest (64 chars).
-fn hex_digest(b: &[u8]) -> String {
+pub(crate) fn hex_digest(b: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(64);
     for byte in b {
@@ -165,10 +165,19 @@ enum JournalCommand {
 pub struct Journal {
     tx: mpsc::Sender<JournalCommand>,
     dropped: Arc<AtomicU64>,
+    write_failures: Arc<AtomicU64>,
 }
 impl Journal {
     pub fn new(dir: std::path::PathBuf) -> anyhow::Result<Self> {
-        Self::with_writer(JOURNAL_QUEUE_CAPACITY, move |record| journal(&dir, &record))
+        let write_failures = Arc::new(AtomicU64::new(0));
+        let failures = Arc::clone(&write_failures);
+        let mut j = Self::with_writer(JOURNAL_QUEUE_CAPACITY, move |record| {
+            if !journal(&dir, &record) {
+                failures.fetch_add(1, Ordering::Relaxed);
+            }
+        })?;
+        j.write_failures = write_failures;
+        Ok(j)
     }
     fn with_writer(
         capacity: usize,
@@ -190,6 +199,7 @@ impl Journal {
         Ok(Self {
             tx,
             dropped: Arc::new(AtomicU64::new(0)),
+            write_failures: Arc::new(AtomicU64::new(0)),
         })
     }
     pub fn submit(&self, record: Record) {
@@ -203,6 +213,9 @@ impl Journal {
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
+    pub fn write_failures(&self) -> u64 {
+        self.write_failures.load(Ordering::Relaxed)
+    }
     pub async fn flush(&self) {
         let (done, completed) = oneshot::channel();
         if self.tx.send(JournalCommand::Flush(done)).await.is_ok() {
@@ -214,9 +227,9 @@ impl Journal {
 static JOURNAL_LOCK: Mutex<()> = Mutex::new(());
 const JOURNAL_LIMIT: u64 = 8 << 20;
 
-pub fn journal(state_dir: &Path, rec: &Record) {
+pub fn journal(state_dir: &Path, rec: &Record) -> bool {
     let Ok(_lock) = JOURNAL_LOCK.lock() else {
-        return;
+        return false;
     };
     let result = (|| -> std::io::Result<()> {
         std::fs::create_dir_all(state_dir)?;
@@ -241,13 +254,16 @@ pub fn journal(state_dir: &Path, rec: &Record) {
     })();
     if let Err(e) = result {
         eprintln!("shrinkgate: could not write usage metadata: {e}");
+        return false;
     }
+    true
 }
 
 /// Retained-journal totals, streamed from disk. Estimates are only credited to
 /// completed 2xx requests. Failed/cancelled attempts are reported separately.
 pub fn summary(state_dir: &Path) -> Value {
     let mut requests = 0u64;
+    let mut non_inference = 0u64;
     let mut failed = 0u64;
     let mut saved = 0u64;
     let mut today_saved = 0u64;
@@ -257,6 +273,7 @@ pub fn summary(state_dir: &Path) -> Value {
     let mut cached = 0u64;
     let mut cache_write = 0u64;
     let mut measured = 0u64;
+    let mut missing_usage = 0u64;
     let mut failed_usage_requests = 0u64;
     let mut failed_input = 0u64;
     let mut failed_output = 0u64;
@@ -275,6 +292,10 @@ pub fn summary(state_dir: &Path) -> Value {
                 continue;
             };
             let num = |key: &str| v.get(key).and_then(Value::as_u64).unwrap_or(0);
+            let is_inference = !matches!(
+                v.get("route").and_then(Value::as_str),
+                Some("count_tokens" | "models")
+            );
             requests += 1;
             let success = (200..300).contains(&num("status"));
             if let Some(usage) = v.get("usage").filter(|u| u.is_object()) {
@@ -291,9 +312,15 @@ pub fn summary(state_dir: &Path) -> Value {
                     failed_cached += read("cache_read");
                     failed_cache_write += read("cache_creation");
                 }
+            } else {
+                missing_usage += 1;
             }
             if !success {
                 failed += 1;
+                continue;
+            }
+            if !is_inference {
+                non_inference += 1;
                 continue;
             }
             saved = saved.saturating_add(num("saved_tokens"));
@@ -305,10 +332,12 @@ pub fn summary(state_dir: &Path) -> Value {
     }
     json!({"scope": "retained local journals (up to approximately 16 MiB)",
         "estimator": "candidate UTF-8 bytes / 4; not billed savings", "day_timezone": "UTC",
-        "requests": requests, "failed_or_cancelled_requests": failed, "successful_requests": requests - failed,
+        "requests": requests, "non_inference_requests": non_inference,
+        "failed_or_cancelled_requests": failed, "successful_requests": requests - failed - non_inference,
         "estimated_saved_tokens": saved, "today_estimated_saved_tokens": today_saved,
         "today_successful_requests": today_requests,
-        "provider_usage": {"requests_with_usage": measured, "input_tokens": input, "output_tokens": output,
+        "provider_usage": {"requests_with_usage": measured, "requests_without_usage": missing_usage,
+            "input_tokens": input, "output_tokens": output,
             "cache_read_tokens": cached, "cache_creation_tokens": cache_write,
             "scope": "all observed usage, including failed/cancelled requests; not an invoice",
             "failed_or_cancelled": {"requests_with_usage": failed_usage_requests, "input_tokens": failed_input,
@@ -501,5 +530,34 @@ mod audit_regressions {
             report["provider_usage"]["failed_or_cancelled"]["requests_with_usage"],
             1
         );
+    }
+    #[tokio::test]
+    async fn non_inference_routes_earn_no_credit_and_write_failures_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let count_only = json!({"ts":now_ms(),"route":"count_tokens","status":200,"saved_tokens":500,"usage":null});
+        let models =
+            json!({"ts":now_ms(),"route":"models","status":200,"saved_tokens":500,"usage":null});
+        let infer =
+            json!({"ts":now_ms(),"route":"responses","status":200,"saved_tokens":10,"usage":null});
+        std::fs::write(
+            dir.path().join("usage.jsonl"),
+            format!("{count_only}\n{models}\n{infer}\n"),
+        )
+        .unwrap();
+        let report = summary(dir.path());
+        assert_eq!(report["requests"], 3);
+        assert_eq!(report["non_inference_requests"], 2);
+        assert_eq!(report["successful_requests"], 1);
+        assert_eq!(report["today_successful_requests"], 1);
+        assert_eq!(report["estimated_saved_tokens"], 10);
+        assert_eq!(report["provider_usage"]["requests_with_usage"], 0);
+        assert_eq!(report["provider_usage"]["requests_without_usage"], 3);
+
+        let not_a_dir = dir.path().join("not-a-dir");
+        std::fs::write(&not_a_dir, "blocking file").unwrap();
+        let j = Journal::new(not_a_dir).unwrap();
+        j.submit(record());
+        j.flush().await;
+        assert_eq!(j.write_failures(), 1);
     }
 }

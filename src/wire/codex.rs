@@ -131,11 +131,7 @@ pub fn status() -> String {
     };
     match std::fs::read_to_string(&path) {
         Ok(cur) if cur == state.get("written").and_then(|v| v.as_str()).unwrap_or("") => {
-            let base = state
-                .get("engine_url")
-                .and_then(|v| v.as_str())
-                .unwrap_or("?");
-            format!("codex: connected through the ShrinkGate engine at {base}")
+            "codex: connected through the recorded ShrinkGate route".into()
         }
         Ok(_) => {
             "codex: config.toml changed since connect; run `shrinkgate uninstall codex` to restore"
@@ -145,33 +141,50 @@ pub fn status() -> String {
     }
 }
 
-pub fn uninstall() -> anyhow::Result<bool> {
-    let state_file = wire_state_file("codex");
-    let Some(state) = crate::wire::read_state("codex")? else {
-        println!("Not connected by ShrinkGate. Nothing to restore for Codex.");
-        return Ok(crate::wire::no_other_wires(None));
+fn is_local_engine_url(url: &str, suffix: &str) -> bool {
+    url.strip_prefix("http://127.0.0.1:")
+        .and_then(|rest| rest.strip_suffix(suffix))
+        .and_then(|port| port.parse::<u16>().ok())
+        .is_some_and(|port| port != 0)
+}
+
+fn is_valid_written(text: &str) -> bool {
+    if !text.starts_with(&format!("{START}\n")) || !text.ends_with(&format!("{END}\n")) {
+        return false;
+    }
+    let Ok(doc) = text.parse::<DocumentMut>() else {
+        return false;
     };
-    let path = config_path();
-    let written = state.get("written").and_then(|v| v.as_str()).unwrap_or("");
-    let original = state
-        .get("original")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let cur = std::fs::read_to_string(&path).unwrap_or_default();
-    if cur != written {
-        println!("Codex routing changed since connect. Files kept; resolve the managed provider before retrying.");
-        return Ok(false);
+    if doc.get("model_provider").and_then(|i| i.as_str()) != Some(PROVIDER_ID) {
+        return false;
     }
-    match original {
-        Some(text) => crate::wire::atomic_write(&path, text.as_bytes())?,
-        None => {
-            let _ = std::fs::remove_file(&path);
-        }
-    }
-    let _ = std::fs::remove_file(&state_file);
-    if crate::wire::no_other_wires(Some("codex")) {
-        crate::wire::systemd::remove();
-    }
-    println!("Restored Codex config. Start a new session.");
-    Ok(true)
+    let Some(provider) = doc
+        .get("model_providers")
+        .and_then(|v| v.as_table())
+        .and_then(|t| t.get(PROVIDER_ID))
+        .and_then(|v| v.as_table())
+    else {
+        return false;
+    };
+    let auth_ok = provider
+        .get("requires_openai_auth")
+        .and_then(|i| i.as_bool())
+        == Some(true)
+        || provider
+            .get("env_key")
+            .and_then(|i| i.as_str())
+            .is_some_and(|k| !k.is_empty());
+    provider.get("name").and_then(|i| i.as_str()) == Some("ShrinkGate (local engine)")
+        && provider.get("wire_api").and_then(|i| i.as_str()) == Some("responses")
+        && provider
+            .get("base_url")
+            .and_then(|i| i.as_str())
+            .is_some_and(|u| is_local_engine_url(u, "/v1"))
+        && auth_ok
+}
+
+pub fn uninstall() -> anyhow::Result<()> {
+    crate::wire::recover_whole_file("codex", &config_path(), is_valid_written, |text| {
+        text.parse::<DocumentMut>().is_ok()
+    })
 }

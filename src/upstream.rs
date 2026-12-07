@@ -30,7 +30,9 @@ pub fn make_client() -> UpstreamClient {
         .https_or_http()
         .enable_http1()
         .wrap_connector(http);
-    Client::builder(TokioExecutor::new()).build(https)
+    Client::builder(TokioExecutor::new())
+        .retry_canceled_requests(false)
+        .build(https)
 }
 
 /// A boxed [`Body`] that is `Send` (but not necessarily `Sync`): exactly what
@@ -92,19 +94,6 @@ pub fn hyper_stream(
     boxed_stream(s.map(|r| r.map_err(|e| Box::new(e) as BoxError)))
 }
 
-// Headers that must not be forwarded between the two sides.
-const STRIP_REQ: &[&str] = &[
-    "host",
-    "connection",
-    "keep-alive",
-    "transfer-encoding",
-    "upgrade",
-    "te",
-    "trailer",
-    "expect",
-    "content-length",
-    "accept-encoding",
-];
 const STRIP_RESP: &[&str] = &[
     "connection",
     "keep-alive",
@@ -129,23 +118,97 @@ fn connection_header(src: &HeaderMap, name: &hyper::header::HeaderName) -> bool 
         .any(|token| token.trim().eq_ignore_ascii_case(name.as_str()))
 }
 
-/// Forwardable request headers. When `identity_ae`, Accept-Encoding is forced
-/// to `identity` so usage taps see plain bytes.
-pub fn forward_req_headers(src: &HeaderMap, identity_ae: bool) -> HeaderMap {
+fn unsupported_credential(name: &str) -> bool {
+    name.starts_with("chatgpt-")
+        || name.starts_with("x-chatgpt-")
+        || matches!(
+            name,
+            "x-shrinkgate-upstream"
+                | "openai-account-id"
+                | "x-openai-account-id"
+                | "api-key"
+                | "x-goog-api-key"
+                | "x-auth-token"
+        )
+}
+
+pub fn probe_has_credentials(src: &HeaderMap) -> bool {
+    src.keys().any(|name| {
+        unsupported_credential(name.as_str())
+            || matches!(
+                name.as_str(),
+                "authorization" | "x-api-key" | "proxy-authorization" | "cookie"
+            )
+    })
+}
+
+pub fn preview_headers(
+    src: &HeaderMap,
+    api: crate::config::Api,
+) -> Result<HeaderMap, (u16, &'static str)> {
+    use crate::config::Api;
+    use hyper::header::HeaderName;
+
+    const INVALID: (u16, &str) = (400, "malformed or unsupported credential metadata");
+    if src.keys().any(|name| unsupported_credential(name.as_str())) {
+        return Err(INVALID);
+    }
+    let (allowed, forbidden): (&[&str], &[&str]) = match api {
+        Api::Messages => (
+            &["x-api-key", "anthropic-version", "anthropic-beta"],
+            &["authorization"],
+        ),
+        Api::Chat | Api::Responses => (
+            &["authorization"],
+            &["x-api-key", "anthropic-version", "anthropic-beta"],
+        ),
+    };
+    if forbidden.iter().any(|name| src.contains_key(*name)) {
+        return Err(INVALID);
+    }
     let mut out = HeaderMap::new();
-    for (k, v) in src.iter() {
-        if is_hop(k, STRIP_REQ) || connection_header(src, k) {
-            continue;
+    for &name in allowed {
+        let header = HeaderName::from_static(name);
+        let mut values = src.get_all(&header).iter();
+        if let Some(value) = values.next() {
+            let text = value.to_str().map_err(|_| INVALID)?;
+            if values.next().is_some()
+                || connection_header(src, &header)
+                || text.trim().is_empty()
+                || (name != "anthropic-beta" && text.contains(','))
+                || (name == "authorization" && !valid_bearer(text))
+            {
+                return Err(INVALID);
+            }
+            out.insert(header, value.clone());
         }
-        out.append(k, v.clone());
     }
-    if identity_ae {
-        out.insert(
-            hyper::header::ACCEPT_ENCODING,
-            hyper::header::HeaderValue::from_static("identity"),
-        );
+    if !out.contains_key(allowed[0]) {
+        return Err((401, "required API credentials are missing"));
     }
-    out
+    if api == Api::Messages && !out.contains_key("anthropic-version") {
+        return Err((400, "anthropic-version is required"));
+    }
+    for name in [hyper::header::CONTENT_TYPE, hyper::header::ACCEPT] {
+        if !connection_header(src, &name) {
+            for value in src.get_all(&name) {
+                out.append(name.clone(), value.clone());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn valid_bearer(text: &str) -> bool {
+    let Some((scheme, token)) = text.split_once(' ') else {
+        return false;
+    };
+    let token = token.trim_start_matches(' ').trim_end_matches('=');
+    scheme.eq_ignore_ascii_case("bearer")
+        && !token.is_empty()
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
 }
 
 pub fn forward_resp_headers(src: &HeaderMap) -> HeaderMap {
@@ -370,15 +433,72 @@ mod tests {
     #[test]
     fn connection_nominated_headers_are_removed() {
         let mut h = HeaderMap::new();
-        h.insert("connection", "x-private, keep-alive".parse().unwrap());
-        h.insert("x-private", "secret".parse().unwrap());
+        h.insert("connection", "content-type, keep-alive".parse().unwrap());
+        h.insert("content-type", "application/json".parse().unwrap());
         h.insert("authorization", "Bearer test".parse().unwrap());
-        assert!(!forward_req_headers(&h, true).contains_key("x-private"));
-        assert!(!forward_resp_headers(&h).contains_key("x-private"));
-        assert_eq!(
-            forward_req_headers(&h, true)["authorization"],
-            "Bearer test"
-        );
+        let outbound = preview_headers(&h, crate::config::Api::Responses).unwrap();
+        assert!(!outbound.contains_key("content-type"));
+        assert!(!forward_resp_headers(&h).contains_key("content-type"));
+        assert_eq!(outbound["authorization"], "Bearer test");
+    }
+
+    #[test]
+    fn forwarding_rejects_malformed_duplicate_or_unsupported_credentials() {
+        use crate::config::Api;
+        for (api, headers, status) in [
+            (Api::Chat, &[][..], 401),
+            (Api::Chat, &[("authorization", "Basic dummy")], 400),
+            (
+                Api::Responses,
+                &[("authorization", "Bearer x"), ("authorization", "Bearer y")],
+                400,
+            ),
+            (
+                Api::Responses,
+                &[
+                    ("authorization", "Bearer x"),
+                    ("connection", "authorization"),
+                ],
+                400,
+            ),
+            (
+                Api::Responses,
+                &[
+                    ("authorization", "Bearer x"),
+                    ("chatgpt-account-id", "fixture"),
+                ],
+                400,
+            ),
+            (
+                Api::Responses,
+                &[
+                    ("authorization", "Bearer x"),
+                    ("x-shrinkgate-upstream", "openai"),
+                ],
+                400,
+            ),
+            (Api::Messages, &[("x-api-key", "dummy")], 400),
+            (
+                Api::Messages,
+                &[
+                    ("x-api-key", "dummy"),
+                    ("anthropic-version", "2023-06-01"),
+                    ("anthropic-beta", "one"),
+                    ("anthropic-beta", "two"),
+                ],
+                400,
+            ),
+        ] {
+            let mut input = HeaderMap::new();
+            for &(name, value) in headers {
+                input.append(name, value.parse().unwrap());
+            }
+            assert_eq!(
+                preview_headers(&input, api).unwrap_err().0,
+                status,
+                "{headers:?}"
+            );
+        }
     }
     #[test]
     fn fragmented_sse_and_drop_report_once() {

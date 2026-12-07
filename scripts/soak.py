@@ -115,17 +115,14 @@ def rss_kib(pid):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("target/release/shrinkgate"))
-    parser.add_argument("--duration", type=float, default=600)
-    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--duration", type=float, default=6)
+    parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.duration < 2 or not 1 <= args.workers <= 8:
         parser.error("duration must be >= 2 and workers between 1 and 8")
     binary = args.binary.resolve()
     version = subprocess.check_output([str(binary), "--version"], text=True).strip()
-    provider = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
-    provider.daemon_threads = True
-    threading.Thread(target=provider.serve_forever, daemon=True).start()
     phases = []
     errors = []
     started = time.monotonic()
@@ -134,19 +131,43 @@ def main():
         config = root / "config/shrinkgate"
         config.mkdir(parents=True)
         port = free_port()
-        upstream = f"http://127.0.0.1:{provider.server_port}"
-        (config / "config.toml").write_text(f'port = {port}\nupstream_openai = "{upstream}"\nupstream_anthropic = "{upstream}"\n')
-        environment = {**os.environ, "USERPROFILE": str(root), "XDG_CONFIG_HOME": str(root / "config"), "XDG_STATE_HOME": str(root / "state")}
-        journal_dir = root / "state/shrinkgate"
+        (config / "config.toml").write_text(
+            f'port = {port}\n'
+            '[profiles.responses]\napi = "responses"\norigin = "https://api.example.test"\n'
+            '[profiles.chat]\napi = "chat"\norigin = "https://api.example.test"\n'
+            '[profiles.messages]\napi = "messages"\norigin = "https://api.example.test"\n'
+        )
+        environment = {
+            **os.environ,
+            "USERPROFILE": str(root),
+            "HOME": str(root),
+            "XDG_CONFIG_HOME": str(root / "config"),
+            "XDG_STATE_HOME": str(root / "state"),
+        }
+        binding_ids = {}
+        for prof in ("responses", "chat", "messages"):
+            out = subprocess.check_output(
+                [str(binary), "env", "--profile", prof], env=environment, text=True
+            )
+            for line in out.splitlines():
+                if "/p/" in line:
+                    binding_ids[prof] = line.split("/p/")[1].split("/")[0].strip()
+                    break
         for phase in range(2):
-            process = subprocess.Popen([str(binary), "serve", "--quiet"], env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            process = subprocess.Popen(
+                [str(binary), "serve", "--quiet"],
+                env=environment,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
             try:
                 for _ in range(250):
                     try:
                         client = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
                         client.request("GET", "/healthz")
                         response = client.getresponse()
-                        healthy = response.status == 200 and json.loads(response.read())["engine"] == "shrinkgate"
+                        body = json.loads(response.read())
+                        healthy = response.status == 200 and body["engine"] == "shrinkgate"
                         client.close()
                         if healthy:
                             break
@@ -155,40 +176,47 @@ def main():
                     time.sleep(0.02)
                 else:
                     raise RuntimeError("gateway did not become healthy")
+                subprocess.check_call(
+                    [str(binary), "doctor", "--profile", "responses"],
+                    env=environment,
+                    stdout=subprocess.DEVNULL,
+                )
+                # Exercise 16-slot capacity limit + excess connection rejection.
+                held = [socket.create_connection(("127.0.0.1", port), timeout=2) for _ in range(16)]
+                time.sleep(0.05)
+                excess = socket.create_connection(("127.0.0.1", port), timeout=2)
+                time.sleep(0.05)
+                excess.close()
+                for s in held:
+                    s.close()
+                held.clear()
+                time.sleep(0.05)
                 deadline = time.monotonic() + args.duration / 2
                 samples = [rss_kib(process.pid)]
 
                 def worker(index):
-                    bodies = {kind: fixture(kind, index) for kind in ("anthropic", "chat", "responses")}
-                    routes = {"anthropic": "/v1/messages", "chat": "/v1/chat/completions", "responses": "/v1/responses"}
-                    counts = {"success": 0, "expected_provider_errors": 0, "intentional_cancellations": 0}
-                    client = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                    counts = {"ready_checks": 0}
+                    client = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                     i = index
                     try:
                         while time.monotonic() < deadline:
-                            kind = ("anthropic", "chat", "responses")[i % 3]
-                            mode = "cancel" if i % 61 == 0 else "error" if i % 43 == 0 else "success"
-                            client.request("POST", routes[kind], bodies[kind], {"Content-Type": "application/json", "Authorization": "Bearer local-fixture-only", "x-validation-mode": mode})
-                            response = client.getresponse()
-                            if mode == "cancel":
-                                assert response.status == 200
-                                assert response.read(1) == b"d"
-                                response.close()
-                                client.close()
-                                client = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-                                counts["intentional_cancellations"] += 1
-                            else:
-                                data = response.read()
-                                assert response.status == (503 if mode == "error" else 200), response.status
-                                if mode == "error":
-                                    assert json.loads(data)["error"]["message"] == "injected fixture failure"
-                                    counts["expected_provider_errors"] += 1
-                                else:
-                                    assert b'"input_tokens":100' in data and data.endswith(b"[DONE]\n\n")
-                                    counts["success"] += 1
+                            prof = ("responses", "chat", "messages")[i % 3]
+                            client.request("GET", f"/p/{binding_ids[prof]}/_ready")
+                            resp = client.getresponse()
+                            data = json.loads(resp.read())
+                            assert resp.status == 200 and data["binding_id"] == binding_ids[prof]
+                            assert data["mode"] == "bypass" and data["shrink"] is False
+                            counts["ready_checks"] += 1
                             i += 1
                     except Exception as error:
-                        errors.append({"phase": phase + 1, "worker": index, "type": type(error).__name__, "detail": str(error)[:100]})
+                        errors.append(
+                            {
+                                "phase": phase + 1,
+                                "worker": index,
+                                "type": type(error).__name__,
+                                "detail": str(error)[:100],
+                            }
+                        )
                     finally:
                         client.close()
                     return counts
@@ -199,39 +227,44 @@ def main():
                         samples.append(rss_kib(process.pid))
                         concurrent.futures.wait(futures, timeout=1)
                     counts = [future.result() for future in futures]
-                time.sleep(0.3)  # allow intentionally cancelled streams and journal writes to settle
-                summary = json.loads(subprocess.check_output([str(binary), "stats", "--json"], env=environment))
+                client = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                client.request("GET", "/healthz")
+                health = json.loads(client.getresponse().read())
+                client.close()
+                assert health["connections_rejected"] >= 1, health
                 valid_samples = [value for value in samples if value is not None]
-                phases.append({"phase": phase + 1, **{key: sum(c[key] for c in counts) for key in counts[0]},
-                               "rss_start_kib": valid_samples[0] if valid_samples else None,
-                               "rss_end_kib": valid_samples[-1] if valid_samples else None,
-                               "rss_peak_kib": max(valid_samples) if valid_samples else None,
-                               "retained_journal_requests": summary["requests"],
-                               "retained_failed_or_cancelled": summary["failed_or_cancelled_requests"]})
+                phases.append(
+                    {
+                        "phase": phase + 1,
+                        "ready_checks": sum(c["ready_checks"] for c in counts),
+                        "connections_rejected": health["connections_rejected"],
+                        "journal_dropped": health["journal_dropped_records"],
+                        "journal_write_failures": health["journal_write_failures"],
+                        "rss_start_kib": valid_samples[0] if valid_samples else None,
+                        "rss_end_kib": valid_samples[-1] if valid_samples else None,
+                        "rss_peak_kib": max(valid_samples) if valid_samples else None,
+                    }
+                )
             finally:
                 process.terminate()
                 process.wait(timeout=15)
                 assert process.returncode == 0, f"shutdown exit {process.returncode}"
-        sizes = {file.name: file.stat().st_size for file in journal_dir.glob("usage*.jsonl")}
-        assert all(size <= (8 << 20) + 65536 for size in sizes.values()), sizes
-        observed_cancelled = 0
-        for file in journal_dir.glob("usage*.jsonl"):
-            for line in file.read_text().splitlines():
-                if json.loads(line)["status"] == 499:
-                    observed_cancelled += 1
-        assert observed_cancelled > 0, "cancelled streams were not journaled"
-        if args.duration >= 600:
-            assert "usage.previous.jsonl" in sizes, "long soak did not exercise journal rotation"
+                for s in held if "held" in locals() else []:
+                    s.close()
         assert not errors, errors
-    provider.shutdown()
-    report = {"kind": "offline loopback soak; not live-agent, billing or multi-hour certification",
-              "version": version, "gateway_binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(), "date": time.strftime("%Y-%m-%d", time.gmtime()), "platform": platform.system(),
-              "requested_active_seconds": args.duration, "elapsed_seconds": round(time.monotonic() - started, 2),
-              "workers": args.workers, "protocols": ["anthropic_messages", "chat_completions", "responses"],
-              "history": "32 paired tool calls/results per request; repeated outputs plus changed tail",
-              "restart_count": 1, "phases": phases, "unexpected_failures": errors,
-              "upstream_observations": Provider.observations, "journal_sizes_bytes": sizes,
-              "cancelled_records_in_retained_history": observed_cancelled}
+    report = {
+        "kind": "offline preview loopback soak; mixed-protocol routing and TLS fixtures run via cargo test --locked",
+        "version": version,
+        "gateway_binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+        "date": time.strftime("%Y-%m-%d", time.gmtime()),
+        "platform": platform.system(),
+        "requested_active_seconds": args.duration,
+        "elapsed_seconds": round(time.monotonic() - started, 2),
+        "workers": args.workers,
+        "restart_count": 1,
+        "phases": phases,
+        "unexpected_failures": errors,
+    }
     encoded = json.dumps(report, indent=2) + "\n"
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

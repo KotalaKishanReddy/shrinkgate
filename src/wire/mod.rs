@@ -58,16 +58,419 @@ pub fn write_json_private(path: &Path, v: &Value) -> anyhow::Result<()> {
 /// Serialize CLI changes across processes, including recovery state updates.
 pub fn config_lock() -> anyhow::Result<std::fs::File> {
     let dir = crate::paths::state_dir();
+    let path = dir.join("config.lock");
+    check_recovery_path(&path)?;
     std::fs::create_dir_all(&dir)?;
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(dir.join("config.lock"))?;
+        .open(&path)?;
     fs2::FileExt::try_lock_exclusive(&file)
         .map_err(|_| anyhow::anyhow!("another ShrinkGate configuration command is running"))?;
     Ok(file)
+}
+
+fn check_recovery_path(path: &Path) -> anyhow::Result<()> {
+    for component in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        match std::fs::symlink_metadata(component) {
+            Ok(m) if (component == path && m.is_file()) || (component != path && m.is_dir()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => anyhow::bail!(
+                "cannot use {}: expected a regular file without symlinks",
+                path.display()
+            ),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn open_pinned_parent(parent: &Path) -> anyhow::Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    const O_DIRECTORY: i32 = 0o200000;
+    const O_NOFOLLOW: i32 = 0o400000;
+    for component in parent.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        let meta = std::fs::symlink_metadata(component)?;
+        anyhow::ensure!(
+            meta.is_dir(),
+            "cannot use {}: expected a directory without symlinks",
+            parent.display()
+        );
+    }
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_DIRECTORY | O_NOFOLLOW)
+        .open(parent)?;
+    let dir_meta = dir.metadata()?;
+    let path_meta = std::fs::symlink_metadata(parent)?;
+    anyhow::ensure!(
+        dir_meta.is_dir()
+            && path_meta.is_dir()
+            && dir_meta.dev() == path_meta.dev()
+            && dir_meta.ino() == path_meta.ino(),
+        "cannot use {}: parent directory changed",
+        parent.display()
+    );
+    Ok(dir)
+}
+
+#[cfg(target_os = "linux")]
+fn read_pinned_leaf_nofollow(leaf: &Path) -> anyhow::Result<Option<(String, u64, u64)>> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    const O_NOFOLLOW: i32 = 0o400000;
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(leaf)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let meta = file.metadata()?;
+    anyhow::ensure!(
+        meta.is_file(),
+        "cannot use {}: expected a regular file",
+        leaf.display()
+    );
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(Some((text, meta.dev(), meta.ino())))
+}
+
+pub fn recovery_file(path: &Path) -> anyhow::Result<Option<String>> {
+    check_recovery_path(path)?;
+    #[cfg(target_os = "linux")]
+    {
+        let Some(parent) = path.parent() else {
+            anyhow::bail!("cannot read {}", path.display());
+        };
+        let Some(name) = path.file_name() else {
+            anyhow::bail!("cannot read {}", path.display());
+        };
+        let dir = match open_pinned_parent(parent) {
+            Ok(dir) => dir,
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(None);
+            }
+            Err(_) => anyhow::bail!("cannot read {}", path.display()),
+        };
+        let leaf = PathBuf::from(format!(
+            "/proc/self/fd/{}",
+            std::os::unix::io::AsRawFd::as_raw_fd(&dir)
+        ))
+        .join(name);
+        read_pinned_leaf_nofollow(&leaf)
+            .map(|opt| opt.map(|(text, _, _)| text))
+            .map_err(|_| anyhow::anyhow!("cannot read {}", path.display()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        read_optional(path).map_err(|_| anyhow::anyhow!("cannot read {}", path.display()))
+    }
+}
+
+pub fn manual_recovery(path: &Path, issue: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{}: {issue}. For direct use, disable the ShrinkGate endpoint override in the client or start a direct session; keep the snapshot.",
+        path.display()
+    )
+}
+
+pub fn parse_json_no_duplicates(text: &str) -> anyhow::Result<Value> {
+    let value: Value = serde_json::from_str(text)?;
+    check_no_duplicate_keys(text).map_err(|_| anyhow::anyhow!("duplicate JSON object key"))?;
+    Ok(value)
+}
+
+fn check_no_duplicate_keys(text: &str) -> Result<(), ()> {
+    struct Scanner<'a> {
+        src: &'a str,
+        bytes: &'a [u8],
+        pos: usize,
+    }
+    impl<'a> Scanner<'a> {
+        fn skip_ws(&mut self) {
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        fn scan_string(&mut self) -> Result<String, ()> {
+            let start = self.pos;
+            if self.bytes.get(self.pos) != Some(&b'"') {
+                return Err(());
+            }
+            self.pos += 1;
+            while let Some(&b) = self.bytes.get(self.pos) {
+                self.pos += 1;
+                if b == b'\\' {
+                    self.pos += 1;
+                } else if b == b'"' {
+                    return serde_json::from_str::<String>(&self.src[start..self.pos])
+                        .map_err(|_| ());
+                }
+            }
+            Err(())
+        }
+        fn scan_value(&mut self) -> Result<(), ()> {
+            self.skip_ws();
+            match self.bytes.get(self.pos).copied() {
+                Some(b'"') => {
+                    self.scan_string()?;
+                    Ok(())
+                }
+                Some(b'{') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.bytes.get(self.pos) == Some(&b'}') {
+                        self.pos += 1;
+                        return Ok(());
+                    }
+                    let mut keys = std::collections::HashSet::new();
+                    loop {
+                        self.skip_ws();
+                        let key = self.scan_string()?;
+                        if !keys.insert(key) {
+                            return Err(());
+                        }
+                        self.skip_ws();
+                        if self.bytes.get(self.pos) != Some(&b':') {
+                            return Err(());
+                        }
+                        self.pos += 1;
+                        self.scan_value()?;
+                        self.skip_ws();
+                        match self.bytes.get(self.pos) {
+                            Some(&b',') => self.pos += 1,
+                            Some(&b'}') => {
+                                self.pos += 1;
+                                return Ok(());
+                            }
+                            _ => return Err(()),
+                        }
+                    }
+                }
+                Some(b'[') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.bytes.get(self.pos) == Some(&b']') {
+                        self.pos += 1;
+                        return Ok(());
+                    }
+                    loop {
+                        self.scan_value()?;
+                        self.skip_ws();
+                        match self.bytes.get(self.pos) {
+                            Some(&b',') => self.pos += 1,
+                            Some(&b']') => {
+                                self.pos += 1;
+                                return Ok(());
+                            }
+                            _ => return Err(()),
+                        }
+                    }
+                }
+                Some(_) => {
+                    while let Some(&b) = self.bytes.get(self.pos) {
+                        if matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    Ok(())
+                }
+                None => Err(()),
+            }
+        }
+    }
+    let mut scanner = Scanner {
+        src: text,
+        bytes: text.as_bytes(),
+        pos: 0,
+    };
+    scanner.scan_value()
+}
+
+pub fn legacy_snapshot(agent: &str) -> anyhow::Result<Option<Value>> {
+    let path = wire_state_file(agent);
+    let Some(text) = recovery_file(&path)
+        .map_err(|_| manual_recovery(&path, "snapshot is unreadable or unsafe"))?
+    else {
+        return Ok(None);
+    };
+    let state: Value = parse_json_no_duplicates(&text)
+        .map_err(|_| manual_recovery(&path, "invalid legacy snapshot"))?;
+    anyhow::ensure!(
+        state.get("version").and_then(Value::as_u64) == Some(1),
+        manual_recovery(&path, "unsupported recovery snapshot version")
+    );
+    Ok(Some(state))
+}
+
+fn recovery_target(path: &Path) -> anyhow::Result<Option<String>> {
+    recovery_file(path).map_err(|_| manual_recovery(path, "settings are unreadable or unsafe"))
+}
+
+pub fn apply_recovery(path: &Path, before: &str, restored: Option<&str>) -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::io::AsRawFd;
+
+        let parent = path
+            .parent()
+            .ok_or_else(|| manual_recovery(path, "settings are unreadable or unsafe"))?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| manual_recovery(path, "settings are unreadable or unsafe"))?;
+        let dir = open_pinned_parent(parent)
+            .map_err(|_| manual_recovery(path, "settings are unreadable or unsafe"))?;
+        let dir_fd_path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        let leaf = dir_fd_path.join(name);
+        let (cur, dev, ino) = read_pinned_leaf_nofollow(&leaf)
+            .map_err(|_| manual_recovery(path, "settings are unreadable or unsafe"))?
+            .ok_or_else(|| manual_recovery(path, "settings changed during recovery"))?;
+        anyhow::ensure!(
+            cur == before,
+            manual_recovery(path, "settings changed during recovery")
+        );
+
+        match restored {
+            Some(text) => {
+                let mut tmp = tempfile::NamedTempFile::new_in(&dir_fd_path)
+                    .map_err(|_| manual_recovery(path, "could not write and sync settings"))?;
+                tmp.as_file()
+                    .set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(|_| manual_recovery(path, "could not write and sync settings"))?;
+                tmp.write_all(text.as_bytes())
+                    .map_err(|_| manual_recovery(path, "could not write and sync settings"))?;
+                tmp.as_file()
+                    .sync_all()
+                    .map_err(|_| manual_recovery(path, "could not write and sync settings"))?;
+                let (recheck, rdev, rino) = read_pinned_leaf_nofollow(&leaf)
+                    .map_err(|_| manual_recovery(path, "settings are unreadable or unsafe"))?
+                    .ok_or_else(|| manual_recovery(path, "settings changed during recovery"))?;
+                anyhow::ensure!(
+                    rdev == dev && rino == ino && recheck == before,
+                    manual_recovery(path, "settings changed during recovery")
+                );
+                tmp.persist(&leaf)
+                    .map_err(|_| manual_recovery(path, "could not write and sync settings"))?;
+                dir.sync_all()
+                    .map_err(|_| manual_recovery(path, "could not write and sync settings"))?;
+                let verified = read_pinned_leaf_nofollow(&leaf)
+                    .map_err(|_| manual_recovery(path, "restored settings could not be verified"))?
+                    .map(|(s, _, _)| s);
+                anyhow::ensure!(
+                    verified.as_deref() == Some(text),
+                    manual_recovery(path, "restored settings could not be verified")
+                );
+                Ok(())
+            }
+            None => {
+                let meta = std::fs::symlink_metadata(&leaf)
+                    .map_err(|_| manual_recovery(path, "settings are unreadable or unsafe"))?;
+                let (recheck, rdev, rino) = read_pinned_leaf_nofollow(&leaf)
+                    .map_err(|_| manual_recovery(path, "settings are unreadable or unsafe"))?
+                    .ok_or_else(|| manual_recovery(path, "settings changed during recovery"))?;
+                anyhow::ensure!(
+                    meta.is_file()
+                        && meta.dev() == dev
+                        && meta.ino() == ino
+                        && rdev == dev
+                        && rino == ino
+                        && recheck == before,
+                    manual_recovery(path, "settings changed during recovery")
+                );
+                std::fs::remove_file(&leaf)
+                    .map_err(|_| manual_recovery(path, "could not write and sync settings"))?;
+                dir.sync_all()
+                    .map_err(|_| manual_recovery(path, "could not write and sync settings"))?;
+                let verified = read_pinned_leaf_nofollow(&leaf).map_err(|_| {
+                    manual_recovery(path, "restored settings could not be verified")
+                })?;
+                anyhow::ensure!(
+                    verified.is_none(),
+                    manual_recovery(path, "restored settings could not be verified")
+                );
+                Ok(())
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        anyhow::ensure!(
+            recovery_target(path)?.as_deref() == Some(before),
+            manual_recovery(path, "settings changed during recovery")
+        );
+        let result = match restored {
+            Some(text) => atomic_write(path, text.as_bytes()),
+            None => (|| -> anyhow::Result<()> {
+                std::fs::remove_file(path)?;
+                #[cfg(unix)]
+                std::fs::File::open(path.parent().unwrap())?.sync_all()?;
+                Ok(())
+            })(),
+        };
+        result.map_err(|_| manual_recovery(path, "could not write and sync settings"))?;
+        anyhow::ensure!(
+            recovery_target(path)?.as_deref() == restored,
+            manual_recovery(path, "restored settings could not be verified")
+        );
+        Ok(())
+    }
+}
+
+pub fn recover_whole_file(
+    agent: &str,
+    path: &Path,
+    valid_written: impl Fn(&str) -> bool,
+    valid_original: impl Fn(&str) -> bool,
+) -> anyhow::Result<()> {
+    let Some(state) = legacy_snapshot(agent)? else {
+        println!("No legacy {agent} snapshot; settings kept.");
+        return Ok(());
+    };
+    let snapshot_path = wire_state_file(agent);
+    let written = state
+        .get("written")
+        .and_then(Value::as_str)
+        .filter(|text| valid_written(text))
+        .ok_or_else(|| manual_recovery(&snapshot_path, "invalid managed settings in snapshot"))?;
+    let original = match state.get("original") {
+        Some(Value::Null) => None,
+        Some(Value::String(text)) if valid_original(text) => Some(text.as_str()),
+        _ => {
+            return Err(manual_recovery(
+                &snapshot_path,
+                "missing or invalid original settings",
+            ))
+        }
+    };
+    let current = recovery_target(path)?;
+    if current.as_deref() == original {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        current.as_deref() == Some(written),
+        manual_recovery(path, "settings differ from the legacy snapshot")
+    );
+    anyhow::ensure!(
+        legacy_snapshot(agent)?.as_ref() == Some(&state),
+        manual_recovery(&snapshot_path, "snapshot changed during recovery")
+    );
+    apply_recovery(path, written, original)
 }
 
 pub fn read_optional(path: &Path) -> anyhow::Result<Option<String>> {
@@ -174,10 +577,14 @@ pub fn command_path(path: &Path) -> String {
 
 /// Read bounded health metadata. Configuration/version checks are explicit.
 pub async fn engine_info(port: u16) -> Option<Value> {
+    probe_engine(port, "/healthz").await
+}
+
+async fn probe_engine(port: u16, path: &str) -> Option<Value> {
     let probe = async {
         use http_body_util::BodyExt;
         let req = hyper::Request::builder()
-            .uri(format!("http://127.0.0.1:{port}/healthz"))
+            .uri(format!("http://127.0.0.1:{port}{path}"))
             .body(crate::upstream::full(bytes::Bytes::new()))
             .ok()?;
         let resp = crate::upstream::make_client().request(req).await.ok()?;
@@ -200,6 +607,38 @@ pub async fn engine_info(port: u16) -> Option<Value> {
         .await
         .ok()
         .flatten()
+}
+
+pub fn executable_sha256() -> anyhow::Result<String> {
+    use std::io::Read;
+    // On Linux this opens the executed inode even if the pathname was replaced.
+    #[cfg(target_os = "linux")]
+    let mut file = std::fs::File::open("/proc/self/exe")?;
+    #[cfg(not(target_os = "linux"))]
+    let mut file = std::fs::File::open(std::env::current_exe()?)?;
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let len = file.read(&mut buffer)?;
+        if len == 0 {
+            break;
+        }
+        digest.update(&buffer[..len]);
+    }
+    Ok(crate::store::hex_digest(digest.finish().as_ref()))
+}
+
+pub fn preview_build_matches(info: &Value) -> bool {
+    info["health_protocol"] == crate::server::READINESS_PROTOCOL
+        && info["mode"] == "bypass"
+        && info["shrink"] == false
+        && executable_sha256().is_ok_and(|sha| info["build_sha256"] == sha)
+}
+
+pub async fn preview_ready(port: u16, binding: &crate::config::Binding) -> bool {
+    probe_engine(port, &format!("/p/{}/_ready", binding.id))
+        .await
+        .is_some_and(|info| info["binding_id"] == binding.id && preview_build_matches(&info))
 }
 
 pub fn health_matches(info: &Value, cfg: &Config) -> bool {
